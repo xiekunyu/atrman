@@ -18,7 +18,8 @@ use Webman\MiddlewareInterface;
  * 放行规则（白名单，刻意保守最小）：
  * - 静态资源与 SPA 外壳（带扩展名的文件、/index.html、站点根路径）——升级提示页要能加载；
  * - /pub/* 公共与登录接口、/plugin/webman/push/* 推送通道（进度实时推送依赖）；
- * - /plugin/store/system-update*（升级检查与进度轮询，触发者要能看到进度）；
+ * - /plugin/store/system-update* 的 GET（升级检查与进度轮询，触发者要能看到进度）；
+ *   POST execute 刻意不放行——否则恢复维护期间仍能发起升级，两个任务并发覆盖文件/导库；
  * - /api/v1/* 应用市场对外 API（市场与实例同站部署时，升级任务自己要在维护期里换票下载）；
  * - 其余 GET /sys/* 只读后台请求放行（后台需能正常展示进度），
  *   所有写操作（POST/PUT/DELETE）与 /app/*、/plugin/{am_*}/* 业务请求一律拦截。
@@ -71,8 +72,8 @@ class SystemMaintenance implements MiddlewareInterface
                 return true;
             }
         }
-        // 升级检查与进度查询
-        if (str_starts_with($path, '/plugin/store/system-update')) {
+        // 升级检查与进度查询只放行 GET：POST execute 会发起新升级，维护期间必须拦住
+        if ($method === 'GET' && str_starts_with($path, '/plugin/store/system-update')) {
             return true;
         }
         // 应用市场对外 API：自身就是市场站的实例，升级任务要在维护窗口内换票与拉包，

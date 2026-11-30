@@ -3,8 +3,6 @@
 namespace app\service\system;
 
 use app\service\storage\FileService;
-use app\service\plugin\PluginManager;
-use app\service\plugin\PluginManifestService;
 use app\model\plugin\App as Plugin;
 use app\model\plugin\Widget;
 use app\model\system\Config;
@@ -103,12 +101,18 @@ class DatabaseService
         }
         $lines = ['-- ' . $table];
         foreach ($rows as $row) {
-            $columns = array_keys($row);
-            $lines[] = 'REPLACE INTO ' . self::quoteIdentifier($table)
-                . ' (' . implode(', ', array_map(fn($column) => self::quoteIdentifier($column), $columns)) . ') VALUES ('
-                . implode(', ', array_map(fn($column) => self::sqlValue($row[$column]), $columns)) . ');';
+            $lines[] = self::replaceRowSql($table, $row);
         }
         return implode("\n", $lines);
+    }
+
+    /** 单行 REPLACE 语句（备份导出与恢复回灌共用）。 */
+    public static function replaceRowSql(string $table, array $row): string
+    {
+        $columns = array_keys($row);
+        return 'REPLACE INTO ' . self::quoteIdentifier($table)
+            . ' (' . implode(', ', array_map(fn($column) => self::quoteIdentifier($column), $columns)) . ') VALUES ('
+            . implode(', ', array_map(fn($column) => self::sqlValue($row[$column]), $columns)) . ');';
     }
 
     public static function pluginTablesToSql(array $tables, bool $ifNotExists = false): string
@@ -133,11 +137,14 @@ class DatabaseService
         return implode("\n\n", $sections);
     }
 
-    public static function deletePluginRestoreData(string $name): void
+    /**
+     * 删除插件归属的系统行（菜单/角色授权/配置/小部件/台账）。
+     * 传入快照时复用其中 id，避免刚做完快照又重走一遍树查询。
+     */
+    private static function deletePluginSystemRows(string $name, ?array $snapshot = null): void
     {
-        $configIds = array_column(self::pluginConfigRows($name), 'id');
-        $menuIds = array_column(self::pluginMenuRows($name), 'id');
-
+        $menuIds = array_column($snapshot['menu'] ?? self::pluginMenuRows($name), 'id');
+        $configIds = array_column($snapshot['config'] ?? self::pluginConfigRows($name), 'id');
         if ($menuIds) {
             self::deleteByIds((new RoleMenu())->getTable(), 'menu_id', $menuIds);
             self::deleteByIds((new Menu())->getTable(), 'id', $menuIds);
@@ -147,8 +154,14 @@ class DatabaseService
         }
         self::deleteByField((new Widget())->getTable(), 'app_name', $name);
         self::deleteByField((new Migration())->getTable(), 'app_name', $name);
-        foreach (self::pluginTableNames($name) as $table) {
-            Db::execute('DROP TABLE IF EXISTS ' . self::quoteIdentifier($table));
+    }
+
+    public static function deletePluginRestoreData(string $name, ?array $snapshot = null): void
+    {
+        self::deletePluginSystemRows($name, $snapshot);
+        $tables = $snapshot !== null ? array_column($snapshot['tables'] ?? [], 'table') : self::pluginTableNames($name);
+        foreach ($tables as $table) {
+            Db::execute('DROP TABLE IF EXISTS ' . self::quoteIdentifier((string)$table));
         }
     }
 
@@ -156,6 +169,99 @@ class DatabaseService
     {
         self::deletePluginRestoreData($name);
         Plugin::destroy($pluginId, true);
+    }
+
+    /**
+     * 插件恢复前数据快照：配置/菜单/角色授权/小部件/台账行 + 业务表结构与数据。
+     * restore.sql 含 DDL（MySQL 隐式提交），中途失败事务保护不了，只能靠本快照回灌。
+     */
+    public static function pluginDataSnapshot(string $name): array
+    {
+        $menuRows = self::pluginMenuRows($name);
+        $menuIds = array_column($menuRows, 'id');
+        $roleMenuRows = $menuIds
+            ? Db::table((new RoleMenu())->getTable())->whereIn('menu_id', $menuIds)->select()->toArray()
+            : [];
+        return [
+            'config' => self::pluginConfigRows($name),
+            'menu' => $menuRows,
+            'role_menu' => $roleMenuRows,
+            'widget' => self::pluginWidgetRows($name),
+            'migration' => Migration::where('app_name', $name)->select()->toArray(),
+            'tables' => self::pluginTableSnapshotsByNames(self::pluginTableNames($name)),
+        ];
+    }
+
+    /**
+     * 按快照回灌插件数据（恢复失败兜底）：先清恢复中途留下的残留，再批量 REPLACE 快照行；
+     * 业务表 DROP 后按快照结构重建并回灌。行数据来自本库快照，边构建边执行，
+     * 不再把自产 SQL 拼成巨串重新分词/过黑名单（那是给不可信上传 SQL 用的）。
+     */
+    public static function restorePluginDataSnapshot(string $name, array $snapshot): void
+    {
+        // restore.sql 可能已插入快照之外的菜单/配置并新建业务表，必须先按当前现场清理，
+        // 不能复用恢复前快照的 id/表清单，否则失败回滚会留下孤儿数据。
+        self::deletePluginRestoreData($name);
+
+        $rowTables = [
+            (new Config())->getTable() => $snapshot['config'] ?? [],
+            (new Menu())->getTable() => $snapshot['menu'] ?? [],
+            (new RoleMenu())->getTable() => $snapshot['role_menu'] ?? [],
+            (new Widget())->getTable() => $snapshot['widget'] ?? [],
+            (new Migration())->getTable() => $snapshot['migration'] ?? [],
+        ];
+        foreach ($rowTables as $table => $rows) {
+            if (!$rows) {
+                continue;
+            }
+            // 同一表拼接成单条批量 REPLACE，减少 DB round-trip
+            Db::execute(self::batchReplaceRowSql($table, $rows));
+        }
+        self::rebuildPluginTables($snapshot['tables'] ?? []);
+    }
+
+    /**
+     * 批量 REPLACE INTO：同表多行拼成一条 SQL，减少 DB round-trip。
+     * 列定义取首行（同表快照列一致）。
+     */
+    private static function batchReplaceRowSql(string $table, array $rows): string
+    {
+        if (!$rows) {
+            return '';
+        }
+        $columns = array_keys((array)reset($rows));
+        $colList = implode(', ', array_map(fn($c) => self::quoteIdentifier($c), $columns));
+        $valueLists = [];
+        foreach ($rows as $row) {
+            $row = array_merge(array_fill_keys($columns, null), (array)$row); // 补全缺失列，对齐顺序
+            $valueLists[] = '(' . implode(', ', array_map(fn($c) => self::sqlValue($row[$c]), $columns)) . ')';
+        }
+        return 'REPLACE INTO ' . self::quoteIdentifier($table) . ' (' . $colList . ') VALUES ' . implode(', ', $valueLists);
+    }
+
+    /**
+     * 按快照重建业务表：DROP → 按快照结构重建 → 回灌行（升级回滚与恢复回灌共用）。
+     * SQL 自产（SHOW CREATE TABLE + 本库行），分词后直执；外键开关 try/finally 收口，异常路径必须复位。
+     */
+    public static function rebuildPluginTables(array $tables): void
+    {
+        if (!$tables) {
+            return;
+        }
+        $lines = [];
+        foreach ($tables as $table) {
+            $lines[] = 'DROP TABLE IF EXISTS ' . self::quoteIdentifier((string)$table['table']) . ';';
+        }
+        $lines[] = self::pluginTablesToSql($tables, false);
+
+        Db::execute('SET FOREIGN_KEY_CHECKS=0');
+        try {
+            foreach (self::splitSqlStatements(implode("\n", $lines)) as $statement) {
+                Db::execute($statement);
+            }
+        } finally {
+            Db::execute('SET FOREIGN_KEY_CHECKS=1');
+        }
     }
 
     public static function deleteByIds(string $table, string $field, array $ids): void
@@ -231,62 +337,6 @@ class DatabaseService
     protected static function prefixedTable(string $table): string
     {
         return '`' . self::SQL_PREFIX_PLACEHOLDER . $table . '`';
-    }
-
-    public static function pluginAppToRestoreSql(array $pluginSnapshot, array $manifest): string
-    {
-        $name = (string)($manifest['name'] ?? $pluginSnapshot['name'] ?? '');
-        $snapshotManifest = \normalizeArray($pluginSnapshot['manifest'] ?? []);
-        $manifest = PluginManifestService::completeManifest(array_merge($snapshotManifest, $manifest, ['name' => $name]));
-        $data = array_merge($pluginSnapshot, $manifest);
-        $data['name'] = $name;
-        $data['path'] = 'plugin/' . $name;
-        $data['status'] = 0;
-        $data['manifest'] = $manifest;
-        $data['error_message'] = '';
-        $data['installed_at'] = $pluginSnapshot['installed_at'] ?? date('Y-m-d H:i:s');
-        $data['enabled_at'] = null;
-
-        $insert = [
-            'name' => self::sqlValue($data['name']),
-            'title' => self::sqlValue($data['title'] ?? $name),
-            'icon' => self::sqlValue($data['icon'] ?? ''),
-            'type' => (string)(int)($data['type'] ?? 1),
-            'version' => self::sqlValue($data['version'] ?? '1.0.0'),
-            'description' => self::sqlValue($data['description'] ?? ''),
-            'author' => self::sqlValue($data['author'] ?? ''),
-            'path' => self::sqlValue($data['path']),
-            // 入口声明存于下方 manifest JSON（plugin_app 表无 entry/manage_entry 独立列），不单独写列
-            'open_mode' => self::sqlValue($data['open_mode'] ?? 'micro'),
-            'is_custom' => (string)(int)($data['is_custom'] ?? 0),
-            'is_core' => (string)(int)($data['is_core'] ?? 0),
-            'source' => (string)(int)($data['source'] ?? 1),
-            'scope' => (string)(int)($data['scope'] ?? 1),
-            'platform' => (string)(int)($data['platform'] ?? 1),
-            'is_dev' => (string)(int)($data['is_dev'] ?? 0),
-            'auth' => self::sqlValue($pluginSnapshot['auth'] ?? null),
-            'status' => '0',
-            'config' => self::sqlValue($pluginSnapshot['config'] ?? null),
-            'manifest' => self::sqlValue($manifest),
-            'error_message' => self::sqlValue(''),
-            'installed_at' => self::sqlValue($data['installed_at']),
-            'enabled_at' => 'NULL',
-            'created_by' => '0',
-            'updated_by' => '0',
-            'create_time' => 'UNIX_TIMESTAMP()',
-            'update_time' => 'UNIX_TIMESTAMP()',
-            'delete_time' => 'NULL',
-        ];
-        $update = $insert;
-        unset($update['created_by'], $update['create_time'], $update['delete_time']);
-
-        return "-- plugin_app\n" . self::renderNaturalKeyUpsertSql(
-            self::prefixedTable('plugin_app'),
-            '@plugin_app',
-            '`name` <=> ' . self::sqlValue($name),
-            $insert,
-            $update
-        );
     }
 
     public static function pluginConfigRowsToMigrationSql(string $name, array $rows, bool $restoreValues = false): string
@@ -418,19 +468,6 @@ class DatabaseService
         return implode("\n", $lines);
     }
 
-    public static function executeInstallSql(Plugin $plugin): void
-    {
-        $root = FileService::pluginRootFromPath((string)$plugin->path, (string)$plugin->name);
-        $path = $root . '/' . self::INSTALL_SQL_FILE;
-        // 安装期占位符替换：使插件 install.sql 能引用自身记录 id、标识与入口菜单地址。
-        // 入口菜单 path 使用 {{APP_ENTRY_PATH}}（不含 id），迁移到其他实例时 id 会变而标识不变。
-        self::executeSqlFile($path, [
-            '{{APP_ID}}' => (string)(int)$plugin->id,
-            '{{APP_NAME}}' => (string)$plugin->name,
-            '{{APP_ENTRY_PATH}}' => PluginManager::entryMenuPath((string)$plugin->name),
-        ]);
-    }
-
     public static function executeSqlFile(string $path, array $replacements = []): void
     {
         if (!is_file($path)) {
@@ -464,9 +501,15 @@ class DatabaseService
         '/\b(drop|rename)\s+(user|database)\b/i'          => '账号/库级操作',
         '/\bcreate\s+user\b/i'                            => '账号创建',
         '/\balter\s+user\b/i'                             => '账号修改',
+        '/^\s*set\s+password\b/i'                         => '账号修改',
         '/\b(grant|revoke)\s+[^\n]*\bon\b/i'              => '授权变更',
         '/\binto\s+(outfile|dumpfile)\b/i'                => '服务端写文件',
         '/\bload_file\s*\(/i'                             => '服务端读文件',
+        '/^\s*load\s+(data|xml)\b/i'                      => '服务端文件导入',
+        // PREPARE + EXECUTE 可把任意语句（含 FROM_BASE64 解码）绕开关键词黑名单，插件 SQL 无此需求
+        '/^\s*(prepare|execute|deallocate)\b/i'           => '动态SQL',
+        '/\bcreate\s+(aggregate\s+)?function\b[^;]*\bsoname\b/i' => 'UDF 加载',
+        '/^\s*install\s+(plugin|soname)\b/i'              => '服务端插件加载',
         '/\bset\s+global\b/i'                             => '全局变量修改',
         '/\bshutdown\b/i'                                 => '关闭数据库',
     ];

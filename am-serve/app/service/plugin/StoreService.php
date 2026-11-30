@@ -12,7 +12,7 @@ use app\service\plugin\provider\StoreProvider;
 use app\utils\Directory;
 use app\utils\Security;
 use support\Log;
-use think\facade\Db;
+use support\think\Db;
 
 /**
  * 应用商店服务
@@ -241,6 +241,7 @@ class StoreService
             'message' => '标识可用',
         ];
     }
+
     // ─────────────────────── 市场账号 ───────────────────────
 
     /**
@@ -394,6 +395,7 @@ class StoreService
             return '';
         }
     }
+
     // ─────────────────────── 安装 / 更新 ───────────────────────
 
     /**
@@ -434,8 +436,7 @@ class StoreService
 
             $zipPath = self::downloadByTicket($ticket, (string)$app['name'], $installVersion);
 
-            // 完整性门槛：市场包一律以官方发布清单为准，与是否付费无关。
-            // 让 license_required 顺带决定要不要校验，等于免费应用可以装任意未签名代码。
+            // 完整性门槛：市场包一律以官方发布清单为准，与是否付费无关（口径见 performInstall）
             ReleaseManifestService::check($zipPath, (string)$app['name'], $installVersion, 0);
 
             $licenseRequired = (bool)($ticket['license_required'] ?? false);
@@ -464,19 +465,16 @@ class StoreService
     }
 
     /**
-     * 更新应用（非级联薄封装）：目标已禁用时直接覆盖安装，
-     * 启用中则转共享编排（自动停用 → 升级 → 自动恢复），不再要求人工先禁用。
+     * 更新应用：启用/禁用态统一走共享级联编排（cascadeUpdate）——
+     * 全局串行锁 + 升级前快照 + 失败回滚 + 购买预检 + 版本漂移守卫，不再按启用态分叉。
      */
     public static function update(string $appId): array
     {
-        $zipPath = '';
         try {
-            $provider = self::getProvider();
-            $app = $provider->detail($appId);
+            $app = self::getProvider()->detail($appId);
             if (!$app || empty($app['name'])) {
                 throw new ApiException('应用不存在');
             }
-
             $plugin = Plugin::where('name', (string)$app['name'])->find();
             if (!$plugin) {
                 throw new ApiException('应用未安装');
@@ -487,37 +485,18 @@ class StoreService
             // 下载前硬守卫：预检弹窗拦不住「直接打 /plugin/store/update」的调用，
             // 不兼容时在此中止，绝不走到 ticket → 下载 → installPackage 才报错
             self::assertTargetCompatible((array)$app);
-            if ((int)$plugin->status === 1) {
-                // 启用中：转共享编排（自动停用 → 升级 → 自动恢复），失败结果原样上抛
-                $auto = self::cascadeUpdate($appId);
-                if (empty($auto['data']['ok'])) {
-                    return $auto;
-                }
-                return [
-                    'success' => true,
-                    'message' => (string)$auto['message'],
-                    'data'    => $auto['data']['plugin'] ?? [],
-                ];
-            }
 
-            $ret = self::performInstall($appId, (array)$app);
-            if (!empty($ret['need_purchase'])) {
-                return self::purchaseRequiredResult((array)$ret['ticket']);
+            $result = self::cascadeUpdate($appId);
+            if (empty($result['data']['ok'])) {
+                return $result;
             }
-            $zipPath = (string)($ret['zipPath'] ?? '');
-            $plugin = $ret['plugin'] ?? null;
-
             return [
                 'success' => true,
-                'message' => '更新成功',
-                'data' => $plugin ? PluginManifestService::enrichPlugin($plugin) : [],
+                'message' => (string)$result['message'],
+                'data'    => $result['data']['plugin'] ?? [],
             ];
         } catch (\Throwable $e) {
             return ['success' => false, 'message' => $e->getMessage(), 'data' => []];
-        } finally {
-            if ($zipPath !== '' && is_file($zipPath)) {
-                @unlink($zipPath);
-            }
         }
     }
 
@@ -863,6 +842,7 @@ class StoreService
             throw new ApiException('下载安装包失败：文件为空');
         }
     }
+
     // ─────────────────────── License 授权 ───────────────────────
 
     /** 写入 License 文件到插件目录 */
@@ -1034,6 +1014,7 @@ class StoreService
         }
         return $list;
     }
+
     // ─────────────────────── 心跳（每周一次，打开应用时触发） ───────────────────────
 
     /** 标记心跳已投递（原子更新，防止并发请求重复投递）
@@ -1044,7 +1025,7 @@ class StoreService
     {
         $interval = (int)config('store.heartbeat.interval', 604800);
         $now = time();
-        $affected = Db::table('am_plugin_app')
+        $affected = Db::table((new Plugin())->getTable())
             ->where('id', $plugin->id)
             ->whereRaw("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(config, '$.license.last_dispatch_time')), JSON_UNQUOTE(JSON_EXTRACT(config, '$.license.last_check_time')), 0) + {$interval} <= {$now}")
             ->update([
@@ -1063,7 +1044,7 @@ class StoreService
             Log::warning('License 心跳投递失败：' . $e->getMessage());
             // 投递失败回滚投递标记，下次打开应用即可重试（避免静默停摆到下个节流窗口）
             try {
-                Db::table('am_plugin_app')
+                Db::table((new Plugin())->getTable())
                     ->where('id', $pluginId)
                     ->update(['config' => Db::raw("JSON_SET(config, '$.license.last_dispatch_time', 0)")]);
             } catch (\Throwable $inner) {
@@ -1218,7 +1199,7 @@ class StoreService
             ->where('code', $code)
             ->whereNull('delete_time')
             ->find();
-        
+
         if ($row) {
             // 已有记录，强制更新值
             if ((string)$row->value !== $value) {
@@ -1226,13 +1207,13 @@ class StoreService
             }
             return;
         }
-        
+
         // 查找已软删除的记录（包含已删除的）
         $deletedRow = Config::where('app_name', self::CONFIG_APP)
             ->where('code', $code)
             ->withTrashed()
             ->find();
-        
+
         if ($deletedRow) {
             // 恢复软删除的记录并更新值
             $deletedRow->restore();
@@ -1261,7 +1242,7 @@ class StoreService
             ->where('code', $code)
             ->withTrashed()
             ->find();
-        
+
         if ($row) {
             $row->force(true)->delete();
         }

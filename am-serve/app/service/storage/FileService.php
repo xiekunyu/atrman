@@ -15,18 +15,29 @@ class FileService
 {
     public const MANIFEST_FILE = 'manifest.json';
     public const MAX_LOGO_SIZE = 2097152;
-    public const MAX_PACKAGE_FILES = 5000;
-    public const MAX_PACKAGE_FILE_SIZE = 52428800;
-    public const MAX_PACKAGE_UNCOMPRESSED_SIZE = 104857600;
+
+    /** 插件安装包解压限额（防 zip 炸弹） */
+    public const PACKAGE_LIMITS = [
+        'files' => 5000,
+        'file_size' => 52428800,     // 单文件 50MB
+        'total_size' => 104857600,   // 解压总量 100MB
+    ];
+
+    /** 备份包解压限额：备份含 vendor 与上传文件，体量远大于安装包，单独放宽（仍设上限防撑爆磁盘） */
+    public const BACKUP_LIMITS = [
+        'files' => 100000,
+        'file_size' => 1073741824,   // 单文件 1GB（大型数据库导出）
+        'total_size' => 10737418240, // 解压总量 10GB
+    ];
 
     public static function pluginRoot(): string
     {
-        return base_path()  . '/plugin';
+        return base_path() . '/plugin';
     }
 
     public static function widgetRoute(string $pluginName): string
     {
-        return 'app' . '/' . $pluginName . '/' . 'widget';
+        return 'app/' . $pluginName . '/widget';
     }
 
     public static function widgetPublicRoot(string $pluginName): string
@@ -117,7 +128,8 @@ class FileService
         }
     }
 
-    public static function extractZipSafely(string $zipPath, string $targetDir): void
+    /** 安全解压：条目名校验 + 限额（默认插件安装包口径，备份包传 BACKUP_LIMITS）。 */
+    public static function extractZipSafely(string $zipPath, string $targetDir, array $limits = self::PACKAGE_LIMITS, ?callable $onProgress = null): void
     {
         $zip = new ZipArchive();
         if ($zip->open($zipPath) !== true) {
@@ -126,12 +138,15 @@ class FileService
 
         $totalSize = 0;
         $entryCount = $zip->numFiles;
-        if ($entryCount > self::MAX_PACKAGE_FILES) {
+        if ($entryCount > $limits['files']) {
             $zip->close();
-            throw new ApiException('安装包内文件数量超过限制：' . $entryCount);
+            throw new ApiException('压缩包内文件数量超过限制：' . $entryCount);
         }
 
         for ($i = 0; $i < $entryCount; $i++) {
+            if ($onProgress !== null) {
+                $onProgress();
+            }
             $stat = $zip->statIndex($i);
             if ($stat === false) {
                 continue;
@@ -139,14 +154,14 @@ class FileService
             $entryName = (string)($stat['name'] ?? '');
             self::validateZipEntryName($entryName);
 
-            if ($stat['size'] > self::MAX_PACKAGE_FILE_SIZE) {
+            if ($stat['size'] > $limits['file_size']) {
                 $zip->close();
-                throw new ApiException('安装包内文件大小超过限制：' . $entryName);
+                throw new ApiException('压缩包内文件大小超过限制：' . $entryName);
             }
             $totalSize += $stat['size'];
-            if ($totalSize > self::MAX_PACKAGE_UNCOMPRESSED_SIZE) {
+            if ($totalSize > $limits['total_size']) {
                 $zip->close();
-                throw new ApiException('安装包解压总大小超过限制');
+                throw new ApiException('压缩包解压总大小超过限制');
             }
 
             $entryNameNormalized = str_replace('\\', '/', $entryName);
@@ -157,7 +172,22 @@ class FileService
                 Directory::ensureDir($targetPath);
             } else {
                 Directory::ensureDir(dirname($targetPath));
-                if (!@copy('zip://' . $zipPath . '#' . $entryName, $targetPath)) {
+                // 从已打开的句柄取流拷贝：zip:// 包装每条目都会重开归档，大备份下是 O(n²)
+                $in = $zip->getStream($entryName);
+                if ($in === false) {
+                    $zip->close();
+                    throw new ApiException('安装包文件读取失败：' . $entryName);
+                }
+                $out = @fopen($targetPath, 'wb');
+                if ($out === false) {
+                    fclose($in);
+                    $zip->close();
+                    throw new ApiException('安装包文件解压失败：' . $entryName);
+                }
+                $copied = stream_copy_to_stream($in, $out);
+                fclose($in);
+                fclose($out);
+                if ($copied === false) {
                     $zip->close();
                     throw new ApiException('安装包文件解压失败：' . $entryName);
                 }
@@ -165,6 +195,12 @@ class FileService
         }
 
         $zip->close();
+    }
+
+    /** 备份包解压（系统/插件备份恢复与上传解析专用）：限额口径见 BACKUP_LIMITS，新增备份解压点一律走这里。 */
+    public static function extractBackupZipSafely(string $zipPath, string $targetDir, ?callable $onProgress = null): void
+    {
+        self::extractZipSafely($zipPath, $targetDir, self::BACKUP_LIMITS, $onProgress);
     }
 
     public static function findPackageSourceDir(string $extractDir): string
@@ -392,9 +428,14 @@ class FileService
         if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
             throw new ApiException('插件安装包创建失败');
         }
-        Directory::addDirToZip($zip, $sourceDir, '', [self::MANIFEST_FILE]);
+        // license.json 是实例绑定的授权文件，runtime/.git/node_modules 属本地开发产物，均不得随包分发
+        Directory::addDirToZip($zip, $sourceDir, '', [
+            self::MANIFEST_FILE, 'license.json', 'runtime', '.git', 'node_modules',
+        ]);
         $zip->addFromString(self::MANIFEST_FILE, \jsonEncodePretty($packageManifest));
-        $zip->close();
+        if (!$zip->close()) {
+            throw new ApiException('插件安装包写入失败（磁盘空间不足？）：' . $zipPath);
+        }
 
         return [
             'path' => $zipPath,
@@ -608,15 +649,16 @@ class FileService
         return $root === '' ? self::pluginRoot() . '/' . $name : base_path() . '/' . $root;
     }
 
-
     /** 压缩目录。 */
-    public static function compressDirectory(string $sourceDir, string $zipPath, string $prefix = ''): void
+    public static function compressDirectory(string $sourceDir, string $zipPath, string $prefix = '', ?callable $onProgress = null): void
     {
         $zip = new ZipArchive();
         if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
             throw new ApiException('压缩包创建失败：' . $zipPath);
         }
-        Directory::addDirToZip($zip, $sourceDir, $prefix);
-        $zip->close();
+        Directory::addDirToZip($zip, $sourceDir, $prefix, [], $onProgress);
+        if (!$zip->close()) {
+            throw new ApiException('压缩包写入失败（磁盘空间不足？）：' . $zipPath);
+        }
     }
 }

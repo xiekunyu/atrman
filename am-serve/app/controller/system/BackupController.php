@@ -7,7 +7,6 @@ use app\model\system\Backup;
 use app\model\system\File;
 use app\service\system\BackupJobService;
 use app\service\system\BackupService;
-use app\service\storage\FileService;
 use app\attribute\Permission;
 use app\service\support\QueueService;
 use app\service\storage\UploadService;
@@ -90,10 +89,11 @@ class BackupController extends BaseController
         ]);
 
         if (!$dispatched) {
-            // 队列不可用降级为同步执行：Redis 故障窗口内功能不中断，代价是本次请求阻塞
-            Log::warning('[系统备份] 队列投递失败，降级同步执行 backup_id=' . $record->id);
-            $record = BackupService::backupSystem((int)$record->id);
-            return success('消息队列不可用，已同步完成备份', $record);
+            // 备份必须持有全局运维锁，队列不可用时不能绕过互斥降级同步执行。
+            $message = '消息队列不可用，无法启动受互斥保护的系统备份，请检查队列服务后重试';
+            BackupService::markBackupFailed($record, $message);
+            Log::warning('[系统备份] 队列投递失败，已拒绝无锁同步执行 backup_id=' . $record->id);
+            return error($message);
         }
 
         return success('备份任务已提交，请在列表中查看进度', $record);
@@ -306,16 +306,13 @@ class BackupController extends BaseController
                 ],
             ]);
 
-            // 解析备份清单
+            // 只读包内清单条目（不解压整包）：解析不出清单的包不可恢复，记录落失败态并写明原因
             $backupManifest = [];
+            $parseError = '';
             try {
-                $tempDir = runtime_path() . '/system_backup_upload_' . uniqid();
-                \app\utils\Directory::ensureDir($tempDir);
-                FileService::extractZipSafely($file->getPathname(), $tempDir);
-                $backupManifest = BackupService::readBackupManifest($tempDir);
-                \app\utils\Directory::removeDir($tempDir);
+                $backupManifest = BackupService::readBackupManifestFromZip($file->getPathname());
             } catch (\Throwable $e) {
-                // 解析失败，仍然保存记录
+                $parseError = $e->getMessage();
             }
 
             // 写入备份记录
@@ -330,8 +327,8 @@ class BackupController extends BaseController
                 'database_summary' => null,
                 'plugin_snapshot' => $backupManifest['plugin_list'] ?? [],
                 'manifest' => $backupManifest ?: null,
-                'status' => Backup::STATUS_SUCCESS,
-                'error_message' => '',
+                'status' => $parseError === '' ? Backup::STATUS_SUCCESS : Backup::STATUS_FAILED,
+                'error_message' => $parseError === '' ? '' : mb_substr('备份包解析失败：' . $parseError, 0, 500),
             ]);
 
             $extends = $fileModel->extends ?: [];

@@ -16,11 +16,27 @@ export default {
     })
   },
 
-  /** 投递升级任务（strategy: merged 合并执行 / sequential 逐级执行；仅超级管理员） */
-  execute(strategy: 'merged' | 'sequential') {
+  /** 投递升级任务（strategy: merged 合并执行 / sequential 逐级执行；仅超级管理员）
+   * composer_mode: inline 任务内在线安装依赖（默认）/ manual 跳过，完成后检测并单独安装 */
+  execute(strategy: 'merged' | 'sequential', composerMode: 'inline' | 'manual' = 'inline') {
     return request.post<Api.Common.ApiData>({
       url: '/plugin/store/system-update/execute',
-      data: { strategy }
+      data: { strategy, composer_mode: composerMode }
+    })
+  },
+
+  /** 检测主程序依赖（纯离线：manifest 声明对照 vendor 已装版本） */
+  composerCheck() {
+    return request.get<Api.Common.ApiData>({
+      url: '/plugin/store/system-update/composer/check'
+    })
+  },
+
+  /** 单独安装主程序依赖（targets 为缺失/不兼容子集；仅超级管理员） */
+  composerInstall(targets: Record<string, string>) {
+    return request.post<Api.Common.ApiData>({
+      url: '/plugin/store/system-update/composer/install',
+      data: { targets }
     })
   },
 

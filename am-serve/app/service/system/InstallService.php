@@ -2,9 +2,10 @@
 
 namespace app\service\system;
 
-use app\exception\ApiException;
+use app\service\plugin\PluginManifestService;
 use app\utils\Hashids;
-use support\Db;
+use app\utils\Security;
+use support\think\Db;
 
 /**
  * 系统安装服务
@@ -41,8 +42,8 @@ class InstallService
      */
     private static function getTablesWithPrefix(\PDO $pdo, string $database, string $prefix = 'am_'): array
     {
-        $pdo->exec("USE `{$database}`");
-        $tables = $pdo->query("SHOW TABLES LIKE '{$prefix}%'")->fetchAll(\PDO::FETCH_COLUMN);
+        $pdo->exec('USE ' . DatabaseService::quoteIdentifier($database));
+        $tables = $pdo->query('SHOW TABLES LIKE ' . $pdo->quote(\escapeLike($prefix) . '%'))->fetchAll(\PDO::FETCH_COLUMN);
         return $tables ?: [];
     }
 
@@ -56,8 +57,7 @@ class InstallService
     public static function isInstalled(): bool
     {
         $fileLocked = is_file(runtime_path() . '/install.lock');
-        $envInstalled = env('APP_INSTALL', false) === true
-                     || env('APP_INSTALL', 'false') === 'true';
+        $envInstalled = filter_var(env('APP_INSTALL', false), FILTER_VALIDATE_BOOLEAN);
         if ($fileLocked && $envInstalled) {
             return true;
         }
@@ -117,7 +117,9 @@ class InstallService
             'passed' => $phpOk,
             'level' => 'required',
         ];
-        if (!$phpOk) $allPassed = false;
+        if (!$phpOk) {
+            $allPassed = false;
+        }
 
         // ── PHP 扩展 ──
         $extensions = [
@@ -129,8 +131,11 @@ class InstallService
             ['name' => 'fileinfo',   'desc' => '文件 MIME 类型检测，文件上传安全校验'],
         ];
 
+        // gd/fileinfo 缺失不阻断安装（验证码/上传校验降级），展示口径与判定口径一致标 recommended
+        $optionalExtensions = ['gd', 'fileinfo'];
         foreach ($extensions as $ext) {
             $loaded = extension_loaded($ext['name']);
+            $level = in_array($ext['name'], $optionalExtensions, true) ? 'recommended' : 'required';
             $items[] = [
                 'category' => 'extension',
                 'name' => $ext['name'],
@@ -138,9 +143,9 @@ class InstallService
                 'required' => '需要安装',
                 'current' => $loaded ? '已安装' : '未安装',
                 'passed' => $loaded,
-                'level' => 'required',
+                'level' => $level,
             ];
-            if (!$loaded && !in_array($ext['name'], [ 'gd', 'fileinfo'])) {
+            if (!$loaded && $level === 'required') {
                 $allPassed = false;
             }
         }
@@ -158,11 +163,11 @@ class InstallService
             ['name' => 'pcntl_alarm',           'desc' => '定时器信号，超时任务调度'],
         ];
 
-        $requiredFunctions = ['exec', 'shell_exec', 'putenv', 'proc_open', 'pcntl_fork', 'pcntl_wait', 'pcntl_signal', 'pcntl_signal_dispatch', 'pcntl_alarm'];
-
+        // pcntl 系列仅 Linux 需要：Webman Windows 版不走多进程派生，按 required 判会卡死 Windows 安装向导
+        $isWindows = DIRECTORY_SEPARATOR === '\\';
         foreach ($functions as $func) {
             $available = function_exists($func['name']);
-            $level = in_array($func['name'], $requiredFunctions) ? 'required' : 'recommended';
+            $required = !($isWindows && str_starts_with($func['name'], 'pcntl_'));
             $items[] = [
                 'category' => 'function',
                 'name' => $func['name'],
@@ -170,9 +175,9 @@ class InstallService
                 'required' => '可用',
                 'current' => $available ? '可用' : '不可用（已被禁用或未安装）',
                 'passed' => $available,
-                'level' => $level,
+                'level' => $required ? 'required' : 'recommended',
             ];
-            if (!$available && $level === 'required') {
+            if (!$available && $required) {
                 $allPassed = false;
             }
         }
@@ -341,13 +346,13 @@ class InstallService
                 ];
             }
 
-            // 0. 解析后台入口文件名（提前校验，避免安装中途失败）
+            // 1. 解析后台入口文件名（提前校验，避免安装中途失败）
             $entryFile = self::resolveEntryFile($config['entry_file'] ?? '');
 
-            // 1. 创建数据库连接（自动创建数据库）
+            // 2. 创建数据库连接（自动创建数据库）
             $pdo = self::createDatabaseConnection($config);
 
-            // 2+3. Phinx 执行初始 schema + 播种；显式传连接参数（.env 尚未写入，提前写会让中途失败被误判已安装）
+            // 3. Phinx 执行初始 schema + 播种；显式传连接参数（.env 尚未写入，提前写会让中途失败被误判已安装）
             PhinxService::installBase([
                 'host' => $config['db_host'],
                 'port' => $config['db_port'] ?? '3306',
@@ -372,11 +377,11 @@ class InstallService
             // 6. 写入 .env 文件
             self::writeEnvFile($config, $jwtAccessKey, $jwtRefreshKey, $entryFile, $restorePackageKey);
 
-            // 6.5 应用入口设置：入口文件改名 + 安装页更名（防再次访问，可恢复）
+            // 7. 应用入口设置：入口文件改名 + 安装页更名（防再次访问，可恢复）
             self::applyEntryFile($entryFile);
 
-            // 7. 写入安装锁
-            self::createLockFile($config);
+            // 8. 写入安装锁
+            self::createLockFile();
 
             return [
                 'success' => true,
@@ -410,10 +415,16 @@ class InstallService
             10
         );
 
-        // 创建数据库（如果不存在）
-        $dbName = $config['db_name'];
-        $pdo->exec("CREATE DATABASE IF NOT EXISTS `{$dbName}` DEFAULT CHARACTER SET {$config['db_charset']} COLLATE utf8mb4_unicode_ci");
-        $pdo->exec("USE `{$dbName}`");
+        // 创建数据库（如果不存在）：库名/字符集先做标识符校验，杜绝拼接注入
+        $dbName = (string)$config['db_name'];
+        $charset = (string)($config['db_charset'] ?? 'utf8mb4');
+        if (!preg_match('/^[a-zA-Z0-9_]+$/', $dbName) || !preg_match('/^[a-zA-Z0-9_]+$/', $charset)) {
+            throw new \RuntimeException('数据库名或字符集格式不正确');
+        }
+        $quoted = DatabaseService::quoteIdentifier($dbName);
+        $collate = $charset === 'utf8mb4' ? ' COLLATE utf8mb4_unicode_ci' : '';
+        $pdo->exec("CREATE DATABASE IF NOT EXISTS {$quoted} DEFAULT CHARACTER SET {$charset}{$collate}");
+        $pdo->exec("USE {$quoted}");
 
         return $pdo;
     }
@@ -425,27 +436,36 @@ class InstallService
     {
         $prefix = 'am_'; // 表前缀固定 am_（安装器不再提供自定义，SQL 脚本内表名为硬编码）
         $now = time();
-        $salt = substr(bin2hex(random_bytes(2)), 0, 4); // 4 位随机 salt
+        $salt = Security::randomHex(2); // 4 位随机 salt
         $password = passwordHash($config['admin_password'], $salt);
         $sid = Hashids::getSid('sys');
 
-        // 创建超级管理员角色
-        $pdo->exec("INSERT INTO `{$prefix}system_role` (`name`, `code`, `level`, `data_scope`, `sort`, `status`, `created_by`, `create_time`, `update_time`) VALUES ('超级管理员', 'super_admin', 99, 1, 0, 1, 1, {$now}, {$now})");
-        $roleId = (int)$pdo->lastInsertId();
+        // 多表写入包事务：中途失败不留半套账号/角色数据
+        $pdo->beginTransaction();
+        try {
+            // 创建超级管理员角色
+            $pdo->exec("INSERT INTO `{$prefix}system_role` (`name`, `code`, `level`, `data_scope`, `sort`, `status`, `created_by`, `create_time`, `update_time`) VALUES ('超级管理员', 'super_admin', 99, 1, 0, 1, 1, {$now}, {$now})");
+            $roleId = (int)$pdo->lastInsertId();
 
-        // 创建管理员账号
-        $username = $pdo->quote($config['admin_username']);
-        $nickname = $pdo->quote($config['admin_username']);
-        $pdo->exec("INSERT INTO `{$prefix}system_user` (`sid`, `username`, `password`, `nickname`, `salt`, `status`, `created_by`, `create_time`, `update_time`) VALUES ('{$sid}', {$username}, '{$password}', {$nickname}, '{$salt}', 1, 1, {$now}, {$now})");
-        $userId = (int)$pdo->lastInsertId();
+            // 创建管理员账号
+            $username = $pdo->quote($config['admin_username']);
+            $nickname = $pdo->quote($config['admin_username']);
+            $pdo->exec("INSERT INTO `{$prefix}system_user` (`sid`, `username`, `password`, `nickname`, `salt`, `status`, `created_by`, `create_time`, `update_time`) VALUES ('{$sid}', {$username}, '{$password}', {$nickname}, '{$salt}', 1, 1, {$now}, {$now})");
+            $userId = (int)$pdo->lastInsertId();
 
-        // 关联管理员与角色
-        $pdo->exec("INSERT INTO `{$prefix}system_user_role` (`user_id`, `role_id`) VALUES ({$userId}, {$roleId})");
+            // 关联管理员与角色
+            $pdo->exec("INSERT INTO `{$prefix}system_user_role` (`user_id`, `role_id`) VALUES ({$userId}, {$roleId})");
 
-        // 给超级管理员分配所有菜单权限
-        $menuIds = $pdo->query("SELECT `id` FROM `{$prefix}system_menu`")->fetchAll(\PDO::FETCH_COLUMN);
-        foreach ($menuIds as $menuId) {
-            $pdo->exec("INSERT INTO `{$prefix}system_role_menu` (`role_id`, `menu_id`) VALUES ({$roleId}, {$menuId})");
+            // 给超级管理员分配所有菜单权限（单条多行 INSERT）
+            $menuIds = $pdo->query("SELECT `id` FROM `{$prefix}system_menu`")->fetchAll(\PDO::FETCH_COLUMN);
+            if ($menuIds) {
+                $values = implode(', ', array_map(static fn($id) => "({$roleId}, " . (int)$id . ')', $menuIds));
+                $pdo->exec("INSERT INTO `{$prefix}system_role_menu` (`role_id`, `menu_id`) VALUES {$values}");
+            }
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
         }
     }
 
@@ -471,7 +491,7 @@ class InstallService
             return 'index.html';
         }
 
-        // 自定义：字母开头，仅字母数字下划线连字符，最长 50 字符
+        // 自定义：字母开头，仅字母数字下划线连字符，含 .html 后缀最长 55 字符
         if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]{0,49}\.html$/', $entryFile)) {
             throw new \RuntimeException('入口文件名格式不正确（字母开头，仅支持字母、数字、_、-，以 .html 结尾）');
         }
@@ -520,10 +540,23 @@ class InstallService
      */
     private static function writeEnvFile(array $config, string $jwtAccessKey, string $jwtRefreshKey, string $entryFile, string $restorePackageKey): void
     {
+        $timezone = (string)$config['app_timezone'];
+        if (!in_array($timezone, timezone_identifiers_list(), true)) {
+            throw new \RuntimeException('时区配置不正确');
+        }
+        $debug = filter_var($config['app_debug'], FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
+
+        // 表单值直接落 .env：换行会注入任意键，空白/#/引号会被解析截断，统一校验 + 按需加引号
+        $envValue = static function (string $value): string {
+            if (preg_match('/[\r\n]/', $value)) {
+                throw new \RuntimeException('配置值不能包含换行符');
+            }
+            return preg_match('/[\s#"\'\\\\]/', $value) ? '"' . addcslashes($value, "\"\\") . '"' : $value;
+        };
         $envContent = <<<ENV
 # ---------- 应用基础（安装器写入） ----------
-APP_DEBUG = {$config['app_debug']}
-APP_TIMEZONE = {$config['app_timezone']}
+APP_DEBUG = {$debug}
+APP_TIMEZONE = {$timezone}
 APP_LANGUAGE = zh-CN
 APP_NAME = Atrman
 APP_INSTALL = true
@@ -532,19 +565,19 @@ APP_ENTRY_FILE = {$entryFile}
 
 # ---------- 数据库（安装表单收集） ----------
 DB_TYPE = mysql
-DB_HOSTNAME = {$config['db_host']}
-DB_DATABASE = {$config['db_name']}
-DB_USERNAME = {$config['db_user']}
-DB_PASSWORD = {$config['db_password']}
-DB_PORT = {$config['db_port']}
-DB_CHARSET = {$config['db_charset']}
+DB_HOSTNAME = {$envValue((string)$config['db_host'])}
+DB_DATABASE = {$envValue((string)$config['db_name'])}
+DB_USERNAME = {$envValue((string)$config['db_user'])}
+DB_PASSWORD = {$envValue((string)$config['db_password'])}
+DB_PORT = {$envValue((string)$config['db_port'])}
+DB_CHARSET = {$envValue((string)$config['db_charset'])}
 DB_PREFIX = am_
 
 # ---------- Redis / 缓存（安装表单收集） ----------
 CACHE_DRIVE = redis
-REDIS_HOST = {$config['redis_host']}
-REDIS_PORT = {$config['redis_port']}
-REDIS_PASSWORD = {$config['redis_password']}
+REDIS_HOST = {$envValue((string)$config['redis_host'])}
+REDIS_PORT = {$envValue((string)$config['redis_port'])}
+REDIS_PASSWORD = {$envValue((string)$config['redis_password'])}
 REDIS_PREFIX = atrman:
 # 消息队列独立逻辑库（与缓存 db0 隔离，避免 flush 缓存误伤队列）
 REDIS_QUEUE_DB = 1
@@ -565,18 +598,19 @@ ENV;
         if ($result === false) {
             throw new \RuntimeException('.env 文件写入失败，请检查目录权限');
         }
-        @chmod($envPath, 0644);
+        // .env 含 JWT/HMAC/数据库密码，仅属主可读写
+        @chmod($envPath, 0600);
     }
 
     /**
      * 写入安装锁文件
      */
-    private static function createLockFile(array $config): void
+    private static function createLockFile(): void
     {
         $lockData = json_encode([
             'installed_at' => date('Y-m-d H:i:s'),
             'installed_ip' => request()?->getRealIp() ?: '127.0.0.1',
-            'app_version' => '1.0.0',
+            'app_version' => PluginManifestService::appManifestValue('version', '1.0.0'),
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
 
         $lockPath = runtime_path() . '/install.lock';

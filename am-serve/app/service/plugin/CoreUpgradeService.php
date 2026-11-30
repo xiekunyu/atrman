@@ -7,10 +7,12 @@ use app\service\storage\FileService;
 use app\service\support\PushService;
 use app\service\support\QueueService;
 use app\service\system\BackupService;
+use app\service\system\MaintenanceService;
 use app\service\system\PhinxService;
 use app\exception\ApiException;
 use app\model\system\Migration;
 use app\utils\Directory;
+use app\utils\RedisLock;
 use app\utils\Security;
 use support\Log;
 use support\Redis;
@@ -51,8 +53,8 @@ class CoreUpgradeService
     /** 任务日志行 key 前缀（list） */
     private const LOG_PREFIX = 'atrman:core:upgrade:log:';
 
-    /** 升级串行锁 key（同一时刻只允许一个升级任务） */
-    private const LOCK_KEY = 'atrman:core:upgrade:lock';
+    /** 核心运维共用锁 key（升级、Composer 安装、备份/恢复互斥） */
+    private const LOCK_KEY = MaintenanceService::OPERATION_LOCK_KEY;
 
     /** 全局维护标记 key（SystemMaintenance 中间件读取） */
     public const MAINT_KEY = 'atrman:core:upgrade:maintenance';
@@ -60,15 +62,16 @@ class CoreUpgradeService
     /** 任务/日志快照 TTL（秒） */
     private const TTL = 3600;
 
-    /** 锁 TTL（秒）：短 TTL + 60s 心跳续期。进程挂死/被杀停止续期时锁自动过期，
-        维护标记经 isMaintaining 自愈解除，站点不会长时间卡在维护模式 */
-    private const LOCK_TTL = 120;
+    /** 锁 TTL 下限（秒）；实际 TTL 必须大于整个升级预算，保证备份/下载等无心跳阻塞阶段
+        不会在预算超时触发回滚前先丢锁。进程挂死/被杀停止续期后仍可由 TTL 兜底。 */
+    private const LOCK_TTL = 600;
 
-    /** 单次升级总预算（秒）：超时触发快速恢复（释放锁 + 解除维护 + 提示人工处置） */
+    /** 单次升级总预算默认值（秒）：超时触发恢复（回滚 + 释放锁 + 解除维护）；
+        大站点可在 config/store.php 以 upgrade_timeout 覆盖 */
     private const UPGRADE_TIMEOUT = 300;
 
     /**
-     * 维护标记兜底 TTL（秒）：与锁 TTL 对齐。
+     * 维护标记兜底 TTL 下限（秒）：实际取 max(下限, 总预算)，任务全程标记不能先于任务过期。
      * 取值要保守——任务进程若在重载时被强杀而未摘掉标记，这就是站点挂维护页的最长时间；
      * 正常路径下收尾（含 exitMaintenance）已前置于重载之前，另有 isMaintaining() 的残留自愈兜底。
      */
@@ -88,6 +91,9 @@ class CoreUpgradeService
     /** 本次改过、需在回滚时撤销记录的迁移文件清单 */
     private const APPLIED_FILE = 'applied_migrations.json';
 
+    /** 包元数据文件：不参与覆盖（upgrade.json 供解析；signature.json 属历史包残留，一并跳过） */
+    private const PACKAGE_META = ['upgrade.json', 'signature.json'];
+
     /** 升级配置中本版尚未实现的键（出现即显式提示操作者，绝不静默丢弃） */
     private const UNSUPPORTED_CONFIG = ['pre_hook', 'post_hook', 'env_require'];
 
@@ -106,6 +112,21 @@ class CoreUpgradeService
 
     /** 是否触发超时恢复路径 */
     private static bool $timedOut = false;
+
+    /** 当前任务生效的超时预算（秒） */
+    private static int $timeout = self::UPGRADE_TIMEOUT;
+
+    /** 升级总预算：默认 300 秒，大站点（备份/下载耗时长）可经 store.upgrade_timeout 覆盖 */
+    private static function upgradeTimeout(): int
+    {
+        return max(60, (int)config('store.upgrade_timeout', self::UPGRADE_TIMEOUT));
+    }
+
+    /** 锁/维护标记 TTL：留出一整个预算作为安全余量，覆盖无心跳的备份与下载阶段。 */
+    private static function lockTtl(): int
+    {
+        return max(self::LOCK_TTL, self::upgradeTimeout() * 2);
+    }
 
     /** 日志行保留上限 */
     private const LOG_CAP = 500;
@@ -245,32 +266,34 @@ class CoreUpgradeService
     }
 
     /**
-     * 校验环境 + 建锁 + 投递升级任务（实际执行在队列消费进程内）。
+     * 校验环境 + 投递升级任务；worker 启动时再抢全局运维锁，排队时间不消耗锁 TTL。
      *
      * @param string $strategy sequential|merged
+     * @param string $composerMode inline=任务内在线安装（默认）| manual=跳过安装，完成后提示手动/单独安装
      * @return array{job_id, channel, package_count}
      */
-    public static function execute(string $strategy = 'merged', int $operatorId = 0): array
+    public static function execute(string $strategy = 'merged', int $operatorId = 0, string $composerMode = 'inline'): array
     {
         if (!in_array($strategy, ['sequential', 'merged'], true)) {
             throw new ApiException('升级策略只能是 sequential 或 merged');
+        }
+        if (!in_array($composerMode, ['inline', 'manual'], true)) {
+            throw new ApiException('依赖安装模式只能是 inline 或 manual');
+        }
+
+        // HTTP 侧只做快速拒绝；worker 抢全局运维锁才是最终互斥，避免检查与抢锁之间的竞态。
+        if (self::isMaintaining() || MaintenanceService::isActive() || MaintenanceService::isOperationActive()) {
+            throw new ApiException('其他核心运维任务正在执行，请等待其结束后再发起升级');
         }
 
         $plan = self::buildPlan();
         $packages = self::jsonSafe($plan['packages']);
 
-        // 全局串行锁：主程序覆盖不可并发；锁值存本次任务令牌，释放/续期都按令牌比对，
-        // 防止长任务锁过期后被新任务取得、又被本任务 finally 误删
-        $lockToken = bin2hex(random_bytes(8));
-        $locked = Redis::set(self::LOCK_KEY, $lockToken, 'EX', self::LOCK_TTL, 'NX');
-        if (!$locked) {
-            throw new ApiException('已有主程序升级任务正在进行，请等待其结束后再试');
-        }
-
         $jobId = bin2hex(random_bytes(8));
         self::writeSnapshot($jobId, [
             'job_id' => $jobId,
             'strategy' => $strategy,
+            'composer_mode' => $composerMode,
             'status' => 'queued',
             'phase' => 'queued',
             'current_version' => $plan['current_version'],
@@ -285,14 +308,13 @@ class CoreUpgradeService
         $dispatched = QueueService::dispatch(self::HANDLER, [
             'job_id' => $jobId,
             'strategy' => $strategy,
+            'composer_mode' => $composerMode,
             'packages' => $packages,
             'current_version' => $plan['current_version'],
             'target_version' => $plan['latest_version'],
             'operator_id' => $operatorId,
-            'lock_token' => $lockToken,
         ]);
         if (!$dispatched) {
-            self::releaseLock($lockToken);
             Redis::del(self::SNAP_PREFIX . $jobId);
             throw new ApiException('队列不可用，无法执行主程序升级，请检查队列服务后手动升级');
         }
@@ -345,10 +367,19 @@ class CoreUpgradeService
             if (is_array($data) && !empty($data['hold'])) {
                 return true;
             }
-            if (Redis::exists(self::LOCK_KEY)) {
+            $token = is_array($data) ? (string)($data['lock_token'] ?? '') : '';
+            // 新标记按任务令牌判断归属；无令牌的旧标记兼容旧锁键（现已统一为运维锁）。
+            $owned = $token !== ''
+                ? MaintenanceService::ownsOperation($token)
+                : (bool)Redis::exists(self::LOCK_KEY);
+            if ($owned) {
                 return true;
             }
-            Redis::del(self::MAINT_KEY);
+            if ($token !== '') {
+                RedisLock::releaseJsonToken(self::MAINT_KEY, 'lock_token', $token);
+            } else {
+                Redis::del(self::MAINT_KEY);
+            }
             Log::warning('[CoreUpgrade] 检测到无升级锁的残留维护标记，已自动解除');
             return false;
         } catch (\Throwable $e) {
@@ -368,7 +399,11 @@ class CoreUpgradeService
             return [];
         }
         $data = json_decode($raw, true);
-        return is_array($data) ? $data : [];
+        if (!is_array($data)) {
+            return [];
+        }
+        unset($data['lock_token']);
+        return $data;
     }
 
     // ───────────────────────────── 队列执行体 ─────────────────────────────
@@ -379,12 +414,13 @@ class CoreUpgradeService
      *
      * 两个关键顺序约束：
      * 1. 收尾必须前置于 gracefulReload —— 重载会重启队列消费进程，本函数可能在 reload 之后就被终止；
-     * 2. 全函数绝不向外抛异常 —— 升级任务非幂等，异常外逸会被 PluginJobConsumer 交给队列重投重跑。
+     * 2. 全函数绝不向外抛异常（类头铁律：外逸会被队列重投重跑）。
      */
     public static function run(array $payload): void
     {
         $jobId = (string)($payload['job_id'] ?? '');
         $strategy = (string)($payload['strategy'] ?? 'merged');
+        $composerMode = (string)($payload['composer_mode'] ?? 'inline');
         $packages = self::jsonSafe((array)($payload['packages'] ?? []));
         if ($jobId === '' || !$packages) {
             return;
@@ -393,34 +429,64 @@ class CoreUpgradeService
         $channel = self::channel($jobId);
         $workDir = runtime_path() . '/core_upgrade/' . $jobId;
         $preDir = $workDir . '/' . self::PRE_DIR;
-        // 串行消费断言：静态 $lockToken 是进程内单飞状态，依赖 redis-queue 消费者串行处理。
-        // 若消费模型变为并发/协程，本断言会先炸——届时把令牌改为随 job 载荷传递（payload 已带 lock_token）即可去掉静态属性。
+        // 队列当前为串行消费；即使未来并发，也不能让第二个任务覆盖前一个任务的令牌状态。
         if (self::$lockToken !== '') {
-            throw new \LogicException('CoreUpgradeService 出现并发 run()：队列消费已非串行，须先把 lockToken 迁入任务上下文');
+            self::updateSnapshot($jobId, ['status' => 'failed', 'phase' => 'failed', 'message' => '已有升级任务正在当前进程执行']);
+            self::push($channel, 'done', ['status' => 'failed', 'message' => '已有升级任务正在当前进程执行']);
+            return;
         }
-        self::$lockToken = (string)($payload['lock_token'] ?? '');
-        self::$lastTouch = time();
-        self::$deadline = time() + self::UPGRADE_TIMEOUT;
-        self::$timedOut = false;
-        self::assertAlive();
         $backupId = 0;
         $rollbackOk = false;
         $error = null;
+        $lockToken = '';
+        $maintenanceOn = false;
+        $held = false; // 标记：失败回滚后写入了 hold 标记（站点保持维护），finally 不得解除
 
         try {
+            // 排队结束后才抢锁并开始计时；抢锁失败按失败终态收口，绝不外逸触发队列重投。
+            $lockToken = bin2hex(random_bytes(8));
+            if (!MaintenanceService::acquireOperation($lockToken, self::lockTtl())) {
+                throw new ApiException('其他核心运维任务正在执行，请等待其结束后再发起升级');
+            }
+            self::$lockToken = $lockToken;
+            self::$lastTouch = time();
+            self::$timeout = self::upgradeTimeout();
+            self::$deadline = time() + self::$timeout;
+            self::$timedOut = false;
+            self::assertAlive();
             self::updateSnapshot($jobId, ['status' => 'running', 'phase' => 'prepare', 'message' => '开始执行主程序升级']);
             self::push($channel, 'status', ['status' => 'running', 'phase' => 'prepare']);
 
-            $current = trim((string)($payload['current_version'] ?? ''));
-            if ($current === '') {
-                $current = PluginManifestService::requireAppVersion();
-            }
+            $payloadCurrent = trim((string)($payload['current_version'] ?? ''));
+            $current = PluginManifestService::requireAppVersion();
             $packages = self::sortPackages($packages);
-            self::assertChainContinuity($packages, $current);
             $target = (string)$packages[count($packages) - 1]['version'];
+            $hold = !empty(self::maintenanceInfo()['hold']);
+            if ($current === $target && !$hold) {
+                // 同一升级请求重复投递时，前一个任务可能已完成；不得再按过期 payload 覆盖文件/迁移。
+                self::updateSnapshot($jobId, [
+                    'status' => 'success',
+                    'phase' => 'done',
+                    'target_version' => $target,
+                    'skipped' => true,
+                    'message' => '当前版本已达到目标版本 ' . $target . '，已跳过重复升级任务',
+                ]);
+                self::push($channel, 'done', [
+                    'status' => 'success',
+                    'target_version' => $target,
+                    'skipped' => true,
+                ]);
+                return;
+            }
+            if ($payloadCurrent !== '' && $payloadCurrent !== $current) {
+                throw new ApiException('排队期间当前版本已从 ' . $payloadCurrent . ' 变为 ' . $current
+                    . '，为避免重复或错序升级，已拒绝使用过期任务参数');
+            }
+            self::assertChainContinuity($packages, $current);
 
             // 1. 进入维护模式（升级期间站点暂停访问）
-            self::enterMaintenance($jobId, $current, $target);
+            self::enterMaintenance($jobId, $current, $target, $lockToken);
+            $maintenanceOn = true;
             self::emitLine('已进入维护模式，站点访问暂停（完成后自动解除）。', $channel, $jobId);
 
             Directory::ensureDir($workDir);
@@ -430,6 +496,7 @@ class CoreUpgradeService
             self::updateSnapshot($jobId, ['phase' => 'backup', 'message' => '正在创建升级前整站备份']);
             self::emitLine('正在创建升级前整站备份（含数据库导出），仅作异常时的人工兜底，请耐心等待…', $channel, $jobId);
             $backup = BackupService::backupSystem();
+            self::assertAlive(); // 备份是阻塞调用，返回后立即校验预算与锁归属。
             $backupId = (int)$backup->id;
             self::updateSnapshot($jobId, ['backup_id' => $backupId]);
             self::emitLine('备份完成：备份记录 #' . $backupId . '（版本 ' . (string)$backup->version . '）', $channel, $jobId);
@@ -437,26 +504,38 @@ class CoreUpgradeService
             // 3. 按模式执行（覆盖基座前逐文件建立 pre 快照，任一步失败可精确还原）
             self::updateSnapshot($jobId, ['phase' => 'apply', 'message' => '正在应用升级包']);
             $needRestart = $strategy === 'merged'
-                ? self::runMerged($packages, $current, $target, $jobId, $channel, $workDir)
-                : self::runSequential($packages, $current, $jobId, $channel, $workDir);
+                ? self::runMerged($packages, $current, $target, $jobId, $channel, $workDir, $composerMode)
+                : self::runSequential($packages, $current, $jobId, $channel, $workDir, $composerMode);
 
-            // 4. 版本落库（manifest.json 唯一写入点，顺带清理 .env 残键）
+            // 4. 版本落库（manifest.json 唯一写入点，顺带清理 .env 残键）；
+            //    链上合并后的依赖声明一并写入，供升级后随时检测/单独安装（不依赖任务快照 TTL）
             self::assertAlive();
             self::updateSnapshot($jobId, ['phase' => 'version', 'message' => '正在写入版本号']);
-            self::persistVersion($target, $jobId, $channel, $preDir);
+            [$mergedRequires] = self::mergeMeta($packages);
+            self::persistVersion($target, $jobId, $channel, $preDir, $mergedRequires);
 
-            // 5. 收尾前置：先解除维护并落定成功状态，再触发重载
-            self::exitMaintenance();
-            // 依赖安装失败不中止升级，但完成提示必须带上手动补装指引
-            $snapRaw = Redis::get(self::SNAP_PREFIX . $jobId);
-            $snapData = $snapRaw ? (json_decode($snapRaw, true) ?: []) : [];
-            $composerWarning = (string)($snapData['composer_warning'] ?? '');
+            // 5. 收尾前置：先解除维护让站点恢复服务，再触发重载
+            self::exitMaintenance($jobId, $lockToken);
+            // $maintenanceOn 保持 true，由 finally 统一确认解除（非 hold 场景）
+            // 依赖安装失败/主动跳过不中止升级，但完成提示必须带上补装指引（读快照失败不阻断成功收尾）
+            $composerWarning = '';
+            $composerPending = [];
+            try {
+                $snapRaw = Redis::get(self::SNAP_PREFIX . $jobId);
+                $snapData = $snapRaw ? (json_decode($snapRaw, true) ?: []) : [];
+                $composerWarning = (string)($snapData['composer_warning'] ?? '');
+                $composerPending = (array)($snapData['composer_pending'] ?? []);
+            } catch (\Throwable $e) {
+                Log::warning('[CoreUpgrade] 读依赖告警失败 job=' . $jobId . '：' . $e->getMessage());
+            }
+            $pendingTip = $composerPending ? '，' . count($composerPending) . ' 个依赖待安装（可在本页检测并单独安装）' : '';
             self::updateSnapshot($jobId, [
                 'status' => 'success',
                 'phase' => 'done',
                 'target_version' => $target,
                 'need_restart' => $needRestart,
                 'message' => '主程序已升级到 ' . $target . ($needRestart ? '，正在重载服务生效' : '，本次无需重启')
+                    . $pendingTip
                     . ($composerWarning !== '' ? '。【注意】' . $composerWarning : ''),
             ]);
             self::push($channel, 'done', [
@@ -465,12 +544,14 @@ class CoreUpgradeService
                 'need_restart' => $needRestart,
                 'warning' => $composerWarning,
             ]);
+            // 成功已落定：豁免预算，避免收尾日志恰好踩线超时把 success 覆盖成 failed
+            self::$deadline = PHP_INT_MAX;
             self::emitLine('升级完成：' . $current . ' → ' . $target, $channel, $jobId);
             Log::info('[CoreUpgrade] 升级成功 job=' . $jobId . ' ' . $current . ' → ' . $target);
 
-            // 6. 重载前先释放串行锁：信号发出后本进程可能随 worker 重启被终止，
-            //    若不提前释放，锁会挂到 TTL 到期，期间后续升级会被误判「任务进行中」
-            self::releaseLock();
+            // 6. 重载前先释放运维锁：信号发出后本进程可能随 worker 重启被终止，
+            //    若不提前释放，锁会挂到 TTL 到期，期间后续运维任务会被误判「任务进行中」
+            self::releaseLock($lockToken);
             self::$lockToken = '';
 
             // 7. 重载放在最后：此时状态已落定、锁已释放，进程被终止也不影响结果
@@ -483,79 +564,89 @@ class CoreUpgradeService
             $error = $e;
             Log::error('[CoreUpgrade] 升级任务失败 job=' . $jobId . '：' . get_class($e) . ': ' . $e->getMessage()
                 . ' @ ' . $e->getFile() . ':' . $e->getLine() . "\n" . $e->getTraceAsString());
-            self::emitLine('【失败】' . get_class($e) . ': ' . $e->getMessage(), $channel, $jobId);
-            self::emitLine('出处 ' . $e->getFile() . ':' . $e->getLine(), $channel, $jobId);
-            self::$deadline = PHP_INT_MAX; // 恢复阶段不受升级预算约束
+            // 失败收尾日志不再触发心跳，避免超时/锁失效时二次抛出导致队列重投；
+            // 回滚写操作仍通过 assertRollbackLockOwned() 做严格归属校验。
+            self::$deadline = PHP_INT_MAX;
+            self::emitLine('【失败】' . get_class($e) . ': ' . $e->getMessage(), $channel, $jobId, false);
+            self::emitLine('出处 ' . $e->getFile() . ':' . $e->getLine(), $channel, $jobId, false);
 
-            if (self::$timedOut) {
-                // 超时快速恢复：释放锁与维护，不做文件回滚（耗时且状态未知，交由人工处置）
-                self::exitMaintenance();
-                $timeoutMsg = '升级超时（超过 ' . self::UPGRADE_TIMEOUT . ' 秒），已自动释放升级锁并解除维护。'
-                    . '文件可能处于半升级状态，请立即用升级前备份 #' . $backupId . ' 恢复，或确认后重试升级。';
-                self::emitLine('【超时恢复】' . $timeoutMsg, $channel, $jobId);
-                self::updateSnapshot($jobId, [
-                    'status' => 'failed',
-                    'phase' => 'timeout',
-                    'rolled_back' => false,
-                    'backup_id' => $backupId,
-                    'message' => $timeoutMsg,
-                ]);
-                self::push($channel, 'done', ['status' => 'failed', 'rolled_back' => false, 'timeout' => true, 'message' => $timeoutMsg]);
-            } else {
-            // 自动回滚：只还原本次真正改过的文件 + 撤销本次迁移记录。
-            // 不自动整库还原：那会丢弃维护窗口内队列与后台写入的数据，且跨主版本会被兼容性校验拒绝。
+            $rollbackOk = false;
+            $lockOwned = self::$lockToken !== '' && MaintenanceService::ownsOperation(self::$lockToken);
             try {
-                if (is_dir($preDir)) {
+                if (!is_dir($preDir)) {
+                    // 尚未改动任何基座文件，无需回滚，也不需要在锁失效后继续写文件。
+                    $rollbackOk = true;
+                    self::emitLine('升级在改动任何文件前中止，无需回滚。', $channel, $jobId, false);
+                } elseif (!$lockOwned) {
+                    // 锁已过期或易主时继续 restorePre 会覆盖新任务文件，只能保留现场并钉住维护。
+                    $kept = self::preservePre($preDir, $jobId);
+                    self::holdMaintenanceAfterLockLoss($jobId, $error->getMessage(), $lockToken);
+                    $held = true;
+                    self::emitLine('【严重】升级锁已失效或无法确认归属，已停止自动回滚以避免覆盖其他任务；'
+                        . '文件级回滚镜像' . ($kept !== '' ? '已保留在：' . $kept : '保留失败') . '，请人工检查恢复。', $channel, $jobId, false);
+                } else {
                     self::updateSnapshot($jobId, ['phase' => 'rollback', 'message' => '正在按文件级快照回滚']);
                     $result = self::restorePre($preDir, $channel, $jobId);
+                    self::assertRollbackLockOwned();
                     self::revertAppliedMigrations($workDir, $jobId, $channel);
                     $rollbackOk = empty($result['failed']);
-                } else {
-                    // 尚未改动任何基座文件，直接解除维护
-                    $rollbackOk = true;
-                    self::emitLine('升级在改动任何文件前中止，无需回滚。', $channel, $jobId);
+                    if (!$rollbackOk) {
+                        if (MaintenanceService::ownsOperation($lockToken)) {
+                            self::holdMaintenance($jobId, $error->getMessage(), $lockToken);
+                        } else {
+                            self::holdMaintenanceAfterLockLoss($jobId, $error->getMessage(), $lockToken);
+                        }
+                        $held = true;
+                        $kept = self::preservePre($preDir, $jobId);
+                        self::emitLine('【严重】部分文件未能自动还原，站点保持维护模式，'
+                            . '请到「备份与恢复」用备份 #' . $backupId . ' 人工恢复后重试。', $channel, $jobId, false);
+                        self::emitLine('文件级回滚镜像已保留在：' . ($kept !== '' ? $kept : $preDir . '（未能迁移，请尽快手动备份）')
+                            . '，可用于逐文件人工还原。', $channel, $jobId, false);
+                    }
                 }
                 if ($rollbackOk) {
-                    self::exitMaintenance();
-                } else {
-                    // 先钉住维护再报“保持维护”：否则 finally 释放锁后自愈会直接把维护标记拆掉，
-                    // 站点会带着半升级代码对外服务，日志里的“保持维护模式”就成了假的承诺
-                    self::holdMaintenance($jobId, $error->getMessage());
-                    $kept = self::preservePre($preDir, $jobId);
-                    self::emitLine('【严重】部分文件未能自动还原，站点保持维护模式，'
-                        . '请到「备份与恢复」用备份 #' . $backupId . ' 人工恢复后重试。', $channel, $jobId);
-                    self::emitLine('文件级回滚镜像已保留在：' . ($kept !== '' ? $kept : $preDir . '（未能迁移，请尽快手动备份）')
-                        . '，可用于逐文件人工还原。', $channel, $jobId);
+                    self::exitMaintenance($jobId, $lockToken);
+                    // $maintenanceOn 保持 true，由 finally 统一确认解除（非 hold 场景）
                 }
             } catch (\Throwable $e2) {
                 Log::error('[CoreUpgrade] 回滚异常 job=' . $jobId . '：' . $e2->getMessage());
-                self::holdMaintenance($jobId, $e2->getMessage());
+                if (self::$lockToken !== '' && MaintenanceService::ownsOperation(self::$lockToken)) {
+                    self::holdMaintenance($jobId, $e2->getMessage(), $lockToken);
+                } else {
+                    self::holdMaintenanceAfterLockLoss($jobId, $e2->getMessage(), $lockToken);
+                }
+                $held = true;
                 $kept = self::preservePre($preDir, $jobId);
-                self::emitLine('【严重】自动回滚异常：' . $e2->getMessage() . '，站点保持维护模式，'
-                    . '请用备份 #' . $backupId . ' 人工恢复。'
-                    . ($kept !== '' ? '回滚镜像已保留在：' . $kept : ''), $channel, $jobId);
+                self::emitLine('【严重】自动回滚中止：' . $e2->getMessage() . '，已停止写入以避免并发覆盖，'
+                    . '请人工检查并恢复备份 #' . $backupId . '。'
+                    . ($kept !== '' ? '回滚镜像已保留在：' . $kept : ''), $channel, $jobId, false);
                 $rollbackOk = false;
             }
 
+            $failLabel = self::$timedOut ? '升级超时（超过 ' . self::$timeout . ' 秒）' : '升级失败';
             self::updateSnapshot($jobId, [
                 'status' => 'failed',
                 'phase' => $rollbackOk ? 'rolled-back' : 'failed',
                 'rolled_back' => $rollbackOk,
+                'timeout' => self::$timedOut,
                 'backup_id' => $backupId,
                 'message' => $rollbackOk
-                    ? '升级失败，已回滚到升级前状态：' . $error->getMessage()
-                    : '升级失败：' . $error->getMessage(),
+                    ? $failLabel . '，已回滚到升级前状态：' . $error->getMessage()
+                    : $failLabel . '：' . $error->getMessage()
+                        . ($backupId > 0 ? '。文件未能完全还原，请用升级前备份 #' . $backupId . ' 人工恢复' : ''),
             ]);
             self::push($channel, 'done', [
                 'status' => 'failed',
                 'rolled_back' => $rollbackOk,
+                'timeout' => self::$timedOut,
                 'message' => $error->getMessage(),
             ]);
-            }
         } finally {
+            // 统一重置所有静态状态位——无论成功/失败/hold 都必须清掉，避免影响下一次 run()
             self::$deadline = 0;
             self::$timedOut = false;
-            // 收尾一律吞异常：任何清理失败都不得外逸，否则非幂等的升级任务会被队列重投重跑
+
+            // 收尾一律吞异常（类头铁律），清理失败不得触发重投
             try {
                 if (is_dir($workDir)) {
                     Directory::removeDirWithin($workDir, runtime_path() . '/core_upgrade');
@@ -563,8 +654,16 @@ class CoreUpgradeService
             } catch (\Throwable $e) {
                 Log::warning('[CoreUpgrade] 清理工作目录失败 job=' . $jobId . '：' . $e->getMessage());
             }
-            self::releaseLock();
-            self::$lockToken = '';
+
+            // 维护标记：hold 路径必须保留（站点停维护等人工恢复），其余路径都解除
+            if ($maintenanceOn && !$held) {
+                self::exitMaintenance($jobId, $lockToken);
+            }
+
+            self::releaseLock($lockToken);
+            if (self::$lockToken === $lockToken) {
+                self::$lockToken = '';
+            }
         }
     }
 
@@ -575,7 +674,7 @@ class CoreUpgradeService
      * 依赖安装按「链上最高约束」生效（与 merged 模式同口径），低约束声明跳过并日志说明。
      * @return bool 是否需要重启
      */
-    protected static function runSequential(array $packages, string $current, string $jobId, string $channel, string $workDir): bool
+    protected static function runSequential(array $packages, string $current, string $jobId, string $channel, string $workDir, string $composerMode = 'inline'): bool
     {
         $needRestart = false;
         $total = count($packages);
@@ -606,7 +705,11 @@ class CoreUpgradeService
             foreach ($requires['skipped'] as $pkg => $constraint) {
                 self::emitLine('依赖 ' . $pkg . ' 链上已声明更高约束（' . (string)$applied[$pkg] . '），本包声明 ' . $constraint . ' 跳过', $channel, $jobId);
             }
-            self::runComposer($requires['install'], $jobId, $channel);
+            if ($composerMode === 'manual') {
+                self::composerPending($requires['install'], $jobId, $channel);
+            } else {
+                self::runComposer($requires['install'], $jobId, $channel);
+            }
 
             $needRestart = $needRestart || (bool)$config['need_restart'];
             $current = $version;
@@ -619,7 +722,7 @@ class CoreUpgradeService
      * 依赖合并同样取最高约束，与 sequential 模式结果一致。
      * @return bool 是否需要重启
      */
-    protected static function runMerged(array $packages, string $current, string $target, string $jobId, string $channel, string $workDir): bool
+    protected static function runMerged(array $packages, string $current, string $target, string $jobId, string $channel, string $workDir, string $composerMode = 'inline'): bool
     {
         $overlay = $workDir . '/overlay';
         $preDir = $workDir . '/' . self::PRE_DIR;
@@ -663,8 +766,12 @@ class CoreUpgradeService
         // 3. 合并迁移一次执行
         self::runMigrations($migrations, $current, $target, $jobId, $channel, $workDir);
 
-        // 4. 合并依赖一次安装
-        self::runComposer($composer, $jobId, $channel);
+        // 4. 合并依赖一次安装（manual 模式跳过，落待装清单供升级后单独安装）
+        if ($composerMode === 'manual') {
+            self::composerPending($composer, $jobId, $channel);
+        } else {
+            self::runComposer($composer, $jobId, $channel);
+        }
 
         return $needRestart;
     }
@@ -698,7 +805,7 @@ class CoreUpgradeService
         if ($ticketSha !== $expectSha) {
             throw new ApiException('版本 ' . $version . ' 的下载凭证与升级计划校验值不一致，已中止');
         }
-        
+
         $zip = StoreService::downloadSystemPackage($ticket, $version);
         try {
             $actual = strtolower((string)Security::fileSha256($zip));
@@ -710,10 +817,11 @@ class CoreUpgradeService
             ReleaseManifestService::check($zip, self::CORE_NAME, $version, 1, (string)($package['delta_from_version'] ?? ''));
             self::emitLine('版本 ' . $version . ' 包下载完成，sha256 校验通过（'
                 . self::formatSize((int)filesize($zip)) . '）', $channel, $jobId);
-            
+
             $staging = $workDir . '/' . $subDir;
             Directory::ensureDir($staging);
             FileService::extractZipSafely($zip, $staging);
+            self::assertAlive(); // 下载/解压可能长时间无日志，返回后立即检查预算与锁归属。
             return self::resolvePackageRoot($staging);
         } finally {
             @unlink($zip);
@@ -965,9 +1073,6 @@ class CoreUpgradeService
         return $path;
     }
 
-    /** 包元数据文件：不参与覆盖（upgrade.json 供解析；signature.json 属历史包残留，一并跳过） */
-    private const PACKAGE_META = ['upgrade.json', 'signature.json'];
-
     /** 收集目录下全部文件的相对路径（相对 $root，统一 / 分隔，排除包元数据）。 */
     protected static function collectFiles(string $root): array
     {
@@ -1085,12 +1190,13 @@ class CoreUpgradeService
             $exit = PluginComposerService::streamRequire(
                 $requires,
                 static function (string $line) use ($jobId, $channel): void {
-                    CoreUpgradeService::emitLine($line, $channel, $jobId);
+                    self::emitLine($line, $channel, $jobId);
                 },
                 $timeout,
                 static function (): void {
                     self::touchLock();
-                }
+                },
+                true
             );
             if ($exit !== 0) {
                 $reason = $exit === 124 ? 'composer 执行超时被终止' : 'composer 依赖安装失败（退出码 ' . $exit . '）';
@@ -1102,6 +1208,20 @@ class CoreUpgradeService
             // 开关未开/无 composer/proc_open 被禁/进程启动失败等：同样降级为提示，不中止升级
             self::composerWarning($requires, $jobId, $channel, $e->getMessage());
         }
+    }
+
+    /**
+     * 跳过在线安装（manual 模式）：待装依赖 + 手动命令落快照，
+     * 完成提示引导到升级页「检测依赖」单独安装（声明已随版本写入 manifest，不依赖快照 TTL）。
+     */
+    protected static function composerPending(array $requires, string $jobId, string $channel): void
+    {
+        if (!$requires) {
+            return;
+        }
+        $manual = PluginComposerService::manualCommand($requires);
+        self::emitLine('已选择稍后安装依赖：跳过 ' . count($requires) . ' 个依赖的在线安装，升级完成后可在升级页检测并单独安装。', $channel, $jobId);
+        self::updateSnapshot($jobId, ['composer_pending' => $requires, 'manual_command' => $manual]);
     }
 
     /** 依赖安装失败提示：进度日志 + 任务快照（完成页展示），附手动安装命令。 */
@@ -1120,7 +1240,7 @@ class CoreUpgradeService
      * 写入失败必须抛出（回滚），否则后续检查会以错误基准选包。
      * 这俩文件不在增量包差异清单里（.env 更是覆盖黑名单），故一并并入 pre 快照，回滚时连版本号与环境文件一起还原。
      */
-    protected static function persistVersion(string $version, string $jobId, string $channel, string $preDir = ''): void
+    protected static function persistVersion(string $version, string $jobId, string $channel, string $preDir = '', array $requires = []): void
     {
         $manifestPath = base_path() . '/manifest.json';
         $envPath = base_path() . '/.env';
@@ -1142,6 +1262,8 @@ class CoreUpgradeService
         }
         $manifest['version'] = $version;
         $manifest['release'] = date('Ymd');
+        // 依赖声明随版本落库：升级后检测/单独安装的声明源（manifest 整体在 pre 快照里，回滚一并还原）
+        $manifest['composer'] = ['require' => $requires ?: new \stdClass()];
         if (@file_put_contents($manifestPath, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n") === false) {
             throw new ApiException('manifest.json 写入失败（请检查目录写权限）');
         }
@@ -1211,6 +1333,8 @@ class CoreUpgradeService
         }
 
         foreach ($index as $relative => $state) {
+            // 回滚会写回基座文件，每个文件前都严格确认仍持锁，避免锁过期后覆盖新任务产物。
+            self::assertRollbackLockOwned();
             $relative = (string)$relative;
             $target = base_path() . '/' . $relative;
             if ($state === 'existed') {
@@ -1295,6 +1419,7 @@ class CoreUpgradeService
         if (!$list) {
             return;
         }
+        self::assertRollbackLockOwned();
         try {
             Migration::where('app_name', self::CORE_NAME)
                 ->where('migration_type', Migration::TYPE_SYSTEM)
@@ -1310,25 +1435,26 @@ class CoreUpgradeService
 
     // ───────────────────────────── 维护模式 ─────────────────────────────
 
-    /** 置全局维护标记。 */
-    protected static function enterMaintenance(string $jobId, string $from, string $to): void
+    /** 置全局维护标记（TTL 不短于锁 TTL，并记录令牌用于归属判断）。 */
+    protected static function enterMaintenance(string $jobId, string $from, string $to, string $lockToken): void
     {
-        Redis::setex(self::MAINT_KEY, self::MAINT_TTL, json_encode([
+        Redis::setex(self::MAINT_KEY, max(self::MAINT_TTL, self::lockTtl()), json_encode([
             'job_id' => $jobId,
             'from' => $from,
             'to' => $to,
             'since' => time(),
             'since_text' => date('Y-m-d H:i:s'),
+            'lock_token' => $lockToken,
         ], JSON_UNESCAPED_UNICODE));
     }
 
-    /** 解除维护标记（Redis 不可用时忽略，标记有兜底 TTL）。 */
-    protected static function exitMaintenance(): void
+    /** 仅解除本任务写入的维护标记，避免旧任务误删新任务或 hold 标记。 */
+    protected static function exitMaintenance(string $jobId, string $lockToken): void
     {
         try {
-            Redis::del(self::MAINT_KEY);
+            RedisLock::releaseJsonToken(self::MAINT_KEY, 'lock_token', $lockToken);
         } catch (\Throwable $e) {
-            Log::warning('[CoreUpgrade] 解除维护模式失败：' . $e->getMessage());
+            Log::warning('[CoreUpgrade] 解除维护模式失败 job=' . $jobId . '：' . $e->getMessage());
         }
     }
 
@@ -1339,7 +1465,7 @@ class CoreUpgradeService
      * 会立即把维护标记拆掉，站点就带着「部分已覆盖、部分未还原」的半升级代码对外服务。
      * 之后人工有两种收尾：修好环境重新升级（成功即 exitMaintenance），或用备份人工恢复。
      */
-    protected static function holdMaintenance(string $jobId, string $reason): void
+    protected static function holdMaintenance(string $jobId, string $reason, string $lockToken): void
     {
         try {
             $info = self::maintenanceInfo();
@@ -1351,10 +1477,31 @@ class CoreUpgradeService
                 'since_text' => (string)($info['since_text'] ?? date('Y-m-d H:i:s')),
                 'hold' => 1,
                 'reason' => $reason,
+                'lock_token' => $lockToken,
             ], JSON_UNESCAPED_UNICODE));
         } catch (\Throwable $e) {
             // 钉不住就只剩锁 TTL 兜底，属重大风险，必须显著记错
             Log::error('[CoreUpgrade] 钉住维护标记失败 job=' . $jobId . '，站点可能在半升级状态下对外服务：' . $e->getMessage());
+        }
+    }
+
+    /**
+     * 锁已失效时保留现场。若另一个升级任务仍持锁并写有维护标记，绝不覆盖其标记；
+     * 否则写入 hold，避免半升级站点在锁过期后被自愈逻辑放行。
+     */
+    protected static function holdMaintenanceAfterLockLoss(string $jobId, string $reason, string $failedToken): void
+    {
+        try {
+            $raw = (string)Redis::get(self::MAINT_KEY);
+            $data = is_string($raw) && $raw !== '' ? (json_decode($raw, true) ?: []) : [];
+            $activeToken = is_array($data) ? (string)($data['lock_token'] ?? '') : '';
+            if ($activeToken !== '' && $activeToken !== $failedToken && MaintenanceService::ownsOperation($activeToken)) {
+                Log::error('[CoreUpgrade] 锁失效时检测到其他升级任务仍在执行，保留其维护标记 job=' . $jobId);
+                return;
+            }
+            self::holdMaintenance($jobId, $reason, $failedToken);
+        } catch (\Throwable $e) {
+            Log::error('[CoreUpgrade] 锁失效后保留维护现场失败 job=' . $jobId . '：' . $e->getMessage());
         }
     }
 
@@ -1615,7 +1762,7 @@ class CoreUpgradeService
 
     protected static function writeSnapshot(string $jobId, array $data): void
     {
-        // 进度载体属“尽力而为”：写失败只记日志，绝不因进度存储失败而抛异常（会被队列重投重跑升级）
+        // 进度载体属“尽力而为”：写失败只记日志，绝不抛异常
         try {
             Redis::setex(self::SNAP_PREFIX . $jobId, self::TTL, json_encode($data, JSON_UNESCAPED_UNICODE));
         } catch (\Throwable $e) {
@@ -1637,7 +1784,7 @@ class CoreUpgradeService
     }
 
     /** 单行日志：写任务日志列表 + 推 push（供升级进度页展示）。本方法吞异常并顺带作锁心跳。 */
-    public static function emitLine(string $line, string $channel, string $jobId): void
+    public static function emitLine(string $line, string $channel, string $jobId, bool $heartbeat = true): void
     {
         try {
             $key = self::LOG_PREFIX . $jobId;
@@ -1653,7 +1800,9 @@ class CoreUpgradeService
             Log::warning('[CoreUpgrade] 写任务日志失败 job=' . $jobId . '：' . $e->getMessage());
         }
         // 任务仍在跑就续锁 TTL（长任务如 composer 可能超过锁时长），按 60s 节流
-        self::touchLock();
+        if ($heartbeat) {
+            self::touchLock();
+        }
     }
 
     protected static function push(string $channel, string $event, array $data): void
@@ -1665,39 +1814,64 @@ class CoreUpgradeService
         }
     }
 
+    /** 预算断言：超时立即中止（不受心跳节流限制，emitLine 高频调用覆盖各步骤）。 */
+    protected static function assertWithinBudget(): void
+    {
+        if (self::$deadline > 0 && time() > self::$deadline) {
+            self::$timedOut = true;
+            throw new ApiException('升级执行超过 ' . self::$timeout . ' 秒，触发超时恢复');
+        }
+    }
+
+    /** 锁归属断言（尽力而为）：锁确实易主则中止；Redis 抖动不应把健康升级打成失败。 */
+    protected static function assertLockOwned(): void
+    {
+        try {
+            if (self::$lockToken !== '' && (string)Redis::get(self::LOCK_KEY) !== self::$lockToken) {
+                throw new ApiException('升级锁已失效或被其他任务取得，中止当前升级');
+            }
+        } catch (ApiException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            // 忽略 Redis 异常
+        }
+    }
+
     /** 仅当锁仍属于本任务令牌时续期，避免误续他人锁。 */
     protected static function touchLock(): void
     {
-        // 预算检查不受心跳节流限制：超时立即中止任务（emitLine 高频调用，覆盖各步骤）
-        if (self::$deadline > 0 && time() > self::$deadline) {
-            self::$timedOut = true;
-            throw new ApiException('升级执行超过 ' . self::UPGRADE_TIMEOUT . ' 秒，触发超时恢复');
-        }
+        self::assertWithinBudget();
         if (self::$lockToken === '' || time() - self::$lastTouch < 60) {
             return;
         }
         self::$lastTouch = time();
+        self::assertLockOwned();
         try {
-            if ((string)Redis::get(self::LOCK_KEY) !== self::$lockToken) {
-                throw new ApiException('升级锁已失效或被其他任务取得，中止当前升级');
+            // TTL 用本次任务已锁定的预算，不在心跳里重读配置（避免与 deadline 漂移）。
+            // RedisLock::touch 是原子 compare-and-expire（Lua）：成功续期返回 true；
+            // 返回 false 时再用 assertLockOwned 判断——锁已易主则抛异常，Redis 抖动则静默（下一阶段 assertAlive 会再查）。
+            if (!RedisLock::touch(self::LOCK_KEY, self::$lockToken, max(self::LOCK_TTL, self::$timeout * 2))) {
+                self::assertLockOwned();
             }
-            Redis::expire(self::LOCK_KEY, self::LOCK_TTL);
         } catch (ApiException $e) {
             throw $e;
         } catch (\Throwable $e) {
-            // 忽略：续期失败最多导致锁提前释放，维护标记另有自愈
+            // Redis 抖动时忽略本次续期，下一阶段 assertAlive 会再次检查归属。
         }
     }
 
     /** 阶段边界断言：预算未超且锁仍由本任务持有（防僵尸任务在锁释放后继续改文件）。 */
     protected static function assertAlive(): void
     {
-        if (self::$deadline > 0 && time() > self::$deadline) {
-            self::$timedOut = true;
-            throw new ApiException('升级执行超过 ' . self::UPGRADE_TIMEOUT . ' 秒，触发超时恢复');
-        }
-        if (self::$lockToken !== '' && (string)Redis::get(self::LOCK_KEY) !== self::$lockToken) {
-            throw new ApiException('升级锁已失效或被其他任务取得，中止当前升级');
+        self::assertWithinBudget();
+        self::assertLockOwned();
+    }
+
+    /** 回滚写操作使用严格锁校验：Redis 异常或锁易主都必须立即停止，不能带病覆盖文件。 */
+    protected static function assertRollbackLockOwned(): void
+    {
+        if (self::$lockToken === '' || !MaintenanceService::ownsOperation(self::$lockToken)) {
+            throw new ApiException('升级锁已失效或无法确认归属，已停止自动回滚以避免覆盖其他任务');
         }
     }
 
@@ -1708,21 +1882,11 @@ class CoreUpgradeService
     }
 
     /**
-     * 释放串行锁：按令牌比对后再删。
+     * 释放串行锁：原子令牌比对后再删。
      * 令牌为空（旧载荷 / 非任务来源）时绝不裸删，宁可等 TTL 过期，也不删别人的锁。
      */
     protected static function releaseLock(?string $token = null): void
     {
-        $token = (string)($token ?? self::$lockToken);
-        if ($token === '') {
-            return;
-        }
-        try {
-            if ((string)Redis::get(self::LOCK_KEY) === $token) {
-                Redis::del(self::LOCK_KEY);
-            }
-        } catch (\Throwable $e) {
-            // 忽略，锁随 TTL 自动释放
-        }
+        RedisLock::release(self::LOCK_KEY, (string)($token ?? self::$lockToken));
     }
 }

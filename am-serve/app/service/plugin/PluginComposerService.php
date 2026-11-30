@@ -4,8 +4,12 @@ namespace app\service\plugin;
 
 use app\service\support\PushService;
 use app\service\support\QueueService;
+use app\service\system\BackupService;
+use app\service\system\MaintenanceService;
 use app\exception\ApiException;
 use app\model\plugin\App as PluginApp;
+use app\utils\RedisLock;
+use app\utils\Security;
 use Composer\InstalledVersions;
 use support\Log;
 use support\Redis;
@@ -70,6 +74,31 @@ class PluginComposerService
         $manifest = PluginManifestService::getManifest($plugin);
         $requires = PluginManifestService::normalizeComposer($manifest['composer'] ?? [])['require'];
 
+        $result = self::checkRequires($requires);
+        $state = $result;
+        unset($state['semver_available']);
+        // 保留历史 last_job，仅覆盖检测字段
+        $existing = \normalizeArray($plugin->composer_state) ?: [];
+        if (isset($existing['last_job'])) {
+            $state['last_job'] = $existing['last_job'];
+        }
+        $plugin->composer_state = $state;
+        $plugin->save();
+
+        return $state + [
+            'semver_available' => $result['semver_available'],
+            'php_version' => PHP_VERSION,
+            'env' => self::probeEnv($requires),
+        ];
+    }
+
+    /**
+     * 逐包检测（已装/缺失/不兼容），插件与主程序升级共用。
+     * 纯离线：Composer\InstalledVersions 判存在/版本，composer/semver 判约束满足，不跑 composer。
+     * @return array{requires,installed,missing,incompatible,status,php_ok,checked_at,semver_available}
+     */
+    public static function checkRequires(array $requires): array
+    {
         $semverClass = 'Composer\\Semver\\Semver';
         $semverAvailable = class_exists($semverClass);
         // 仅用于 call_user_func 动态调用，避免静态类型解析在依赖未装时报错
@@ -80,6 +109,7 @@ class PluginComposerService
         foreach ($requires as $pkg => $constraint) {
             if (self::isPackageInstalled($pkg)) {
                 $version = self::installedVersion($pkg);
+                $installed[$pkg] = $version;
                 $satisfied = true;
                 if ($constraint !== '' && $semverAvailable) {
                     try {
@@ -89,10 +119,7 @@ class PluginComposerService
                         $satisfied = true;
                     }
                 }
-                if ($satisfied) {
-                    $installed[$pkg] = $version;
-                } else {
-                    $installed[$pkg] = $version;
+                if (!$satisfied) {
                     $incompatible[$pkg] = ['version' => $version, 'want' => $constraint];
                 }
             } else {
@@ -100,30 +127,51 @@ class PluginComposerService
             }
         }
 
-        $status = self::computeStatus($requires, $installed, $missing, $incompatible);
-
-        $state = [
+        return [
             'requires' => $requires,
             'installed' => $installed,
             'missing' => $missing,
             'incompatible' => $incompatible,
-            'status' => $status,
+            'status' => self::computeStatus($requires, $installed, $missing, $incompatible),
             'php_ok' => version_compare(PHP_VERSION, '8.2.0', '>='),
             'checked_at' => date('Y-m-d H:i:s'),
-        ];
-        // 保留历史 last_job，仅覆盖检测字段
-        $existing = \normalizeArray($plugin->composer_state) ?: [];
-        if (isset($existing['last_job'])) {
-            $state['last_job'] = $existing['last_job'];
-        }
-        $plugin->composer_state = $state;
-        $plugin->save();
-
-        return $state + [
             'semver_available' => $semverAvailable,
-            'php_version' => PHP_VERSION,
-            'env' => self::probeEnv($requires),
         ];
+    }
+
+    /**
+     * 主程序依赖检测：声明源 = 基座 manifest.json 的 composer.require（升级时随版本号写入）。
+     * 核心包经 sha256 + 市场签名校验，可信，豁免白名单预警（与 streamRequire 同口径）。
+     */
+    public static function checkCore(): array
+    {
+        $requires = self::coreRequirements();
+        return self::checkRequires($requires) + [
+            'php_version' => PHP_VERSION,
+            'env' => self::probeEnv($requires, true),
+        ];
+    }
+
+    /** 读当前核心版本声明的 composer 依赖（pkg => constraint）；清单缺失/无声明返回空。 */
+    public static function coreRequirements(): array
+    {
+        try {
+            $manifest = BackupService::readAppManifest();
+        } catch (\Throwable) {
+            return [];
+        }
+        $requires = $manifest['composer']['require'] ?? [];
+        if (!is_array($requires)) {
+            return [];
+        }
+        $normalized = [];
+        foreach ($requires as $pkg => $constraint) {
+            $pkg = trim((string)$pkg);
+            if ($pkg !== '') {
+                $normalized[$pkg] = is_string($constraint) ? trim($constraint) : (string)$constraint;
+            }
+        }
+        return $normalized;
     }
 
     /** 探测运行环境（composer 是否安装/版本、proc_open、可写、开关、白名单）。trustedCore=核心升级包，豁免白名单预警。 */
@@ -191,7 +239,7 @@ class PluginComposerService
         $found = [];
         $lookup = DIRECTORY_SEPARATOR === '\\'
             ? ['where', 'where.exe composer.bat composer composer.phar']
-            : ['which', 'command -v composer'];
+            : ['which', 'composer'];
         [$code, $lookupOut] = self::runShell(escapeshellarg($lookup[0]) . ' ' . $lookup[1] . ' 2>&1');
         if ($code === 0 || $lookupOut !== '') {
             foreach (preg_split('/\r?\n/', $lookupOut) as $line) {
@@ -239,6 +287,14 @@ class PluginComposerService
 
     // ───────────────────────────── 安装派发（HTTP 侧） ─────────────────────────────
 
+    /** HTTP 侧快速拒绝；worker 启动后抢同一把运维锁才是最终互斥。 */
+    protected static function assertNoCoreOperation(string $action): void
+    {
+        if (CoreUpgradeService::isMaintaining() || MaintenanceService::isActive() || MaintenanceService::isOperationActive()) {
+            throw new ApiException('其他核心运维任务正在执行，暂不能' . $action . '，请稍后重试');
+        }
+    }
+
     /**
      * 校验环境并投递安装任务到 plugin_job 队列。
      * @param array $targets pkg => constraint 子集（仅装缺失/不兼容）
@@ -274,6 +330,7 @@ class PluginComposerService
         }
         $targets = $allowed;
 
+        self::assertNoCoreOperation('安装插件依赖');
         $env = self::probeEnv($targets);
         if (!$env['proc_open_available']) {
             throw new ApiException('服务器 PHP 已禁用 proc_open，无法在线安装，请手动执行：' . self::manualCommand($targets));
@@ -285,16 +342,10 @@ class PluginComposerService
             throw new ApiException('基座 vendor / composer.json 不可写，请检查服务器权限');
         }
 
-        // 全局串行锁：改的是共享根 vendor，同一时刻只允许一个安装任务
-        // support\Redis 走 illuminate/redis，set 需位置参数（'EX', ttl, 'NX'），不能传 phpredis 风格选项数组
-        $locked = Redis::set(self::LOCK_KEY, (string)$operatorId, 'EX', self::LOCK_TTL, 'NX');
-        if (!$locked) {
-            throw new ApiException('已有依赖安装任务正在进行，请稍后再试');
-        }
-
         $jobId = bin2hex(random_bytes(8));
         self::writeSnapshot($jobId, [
             'name' => $name,
+            'scope' => 'plugin',
             'status' => 'queued',
             'exit_code' => null,
             'reloaded' => null,
@@ -310,7 +361,67 @@ class PluginComposerService
             'operator_id' => $operatorId,
         ]);
         if (!$dispatched) {
-            self::releaseLock();
+            Redis::del(self::SNAP_PREFIX . $jobId);
+            throw new ApiException('队列不可用，无法异步安装，请手动执行：' . self::manualCommand($targets));
+        }
+
+        return ['job_id' => $jobId, 'channel' => self::channel($jobId)];
+    }
+
+    /**
+     * 主程序升级依赖安装派发：与插件安装共用同一队列 handler（runInstall）——
+     * name 传空，persistLastJob 查无此插件自动空操作，装完同样触发平滑重载。
+     * 与插件路径的唯一口径差异：不校验白名单（升级包经 sha256 + 市场签名校验，
+     * 与 streamRequire 同理；白名单防的是插件注入，核心声明不适用）。
+     * @param array $targets pkg => constraint 子集（仅装缺失/不兼容）
+     * @return array{job_id, channel}
+     */
+    public static function dispatchCoreInstall(array $targets, int $operatorId = 0): array
+    {
+        if (!config('plugin_extend.composer_enabled', false)) {
+            throw new ApiException('Composer 在线安装未开启（plugin_extend.composer_enabled=false），请手动执行：' . self::manualCommand($targets));
+        }
+        $requires = self::coreRequirements();
+        if (!$requires) {
+            throw new ApiException('当前核心版本未声明 composer 依赖');
+        }
+        // targets 必须是声明依赖的子集，防注入任意包
+        $targets = self::filterTargets($targets, $requires);
+        if (!$targets) {
+            throw new ApiException('没有需要安装的依赖（均已满足）');
+        }
+
+        self::assertNoCoreOperation('安装主程序依赖');
+        $env = self::probeEnv($targets, true);
+        if (!$env['proc_open_available']) {
+            throw new ApiException('服务器 PHP 已禁用 proc_open，无法在线安装，请手动执行：' . self::manualCommand($targets));
+        }
+        if (!$env['composer_installed']) {
+            throw new ApiException('未检测到 composer，无法在线安装，请安装 composer 后手动执行：' . self::manualCommand($targets));
+        }
+        if (!$env['vendor_writable']) {
+            throw new ApiException('基座 vendor / composer.json 不可写，请检查服务器权限');
+        }
+
+        $jobId = bin2hex(random_bytes(8));
+        self::writeSnapshot($jobId, [
+            'name' => '',
+            'scope' => 'core',
+            'status' => 'queued',
+            'exit_code' => null,
+            'reloaded' => null,
+            'message' => '任务已排队，等待队列消费进程执行',
+            'operator_id' => $operatorId,
+            'created_at' => date('Y-m-d H:i:s'),
+        ]);
+
+        $dispatched = QueueService::dispatch(self::HANDLER, [
+            'name' => '',
+            'job_id' => $jobId,
+            'targets' => $targets,
+            'operator_id' => $operatorId,
+        ]);
+        if (!$dispatched) {
             Redis::del(self::SNAP_PREFIX . $jobId);
             throw new ApiException('队列不可用，无法异步安装，请手动执行：' . self::manualCommand($targets));
         }
@@ -332,7 +443,7 @@ class PluginComposerService
 
     // ───────────────────────────── 队列执行体（消费进程侧） ─────────────────────────────
 
-    /** 队列 handler 主体：异步跑 composer require，逐行推流，完成后重载。 */
+    /** 队列 handler 主体：worker 抢锁后异步跑 composer require，逐行推流，完成后重载。 */
     public static function runInstall(array $payload): void
     {
         $jobId = (string)($payload['job_id'] ?? '');
@@ -342,39 +453,51 @@ class PluginComposerService
             return;
         }
         $channel = self::channel($jobId);
+        $operationToken = '';
+        $composerToken = '';
+        $timeout = max(30, (int)config('plugin_extend.composer_timeout', 600));
 
         try {
+            // 排队不持锁：任务真正开始时才竞争升级/备份/恢复共用的运维锁。
+            self::assertNoCoreOperation('安装依赖');
+            $operationToken = Security::randomHex(8);
+            if (!MaintenanceService::acquireOperation($operationToken, max(MaintenanceService::OPERATION_LOCK_TTL, $timeout * 2))) {
+                throw new ApiException('其他核心运维任务正在执行，请稍后重试');
+            }
+            $composerToken = Security::randomHex(8);
+            if (!RedisLock::acquire(self::LOCK_KEY, $composerToken, max(self::LOCK_TTL, $timeout + 120))) {
+                throw new ApiException('已有依赖安装任务正在进行，请稍后再试');
+            }
+
             self::updateSnapshot($jobId, ['status' => 'running', 'message' => '开始安装依赖']);
             self::push($channel, 'status', ['status' => 'running']);
 
-            $bin = trim((string)config('plugin_extend.composer_bin', 'composer')) ?: 'composer';
-            // 与探测保持一致：若 worker PATH 取不到配置命令，回退到实际定位到的绝对路径
-            [$composerOk, , $resolvedBin] = self::locateComposer(true);
-            $bin = $composerOk ? $resolvedBin : $bin;
-            $args = '';
-            foreach ($targets as $pkg => $constraint) {
-                $spec = $constraint !== '' ? "$pkg:$constraint" : $pkg;
-                $args .= ' ' . escapeshellarg($spec);
-            }
-            $cmd = escapeshellarg($bin) . ' require' . $args
-                . ' -n --no-progress --no-interaction --with-all-dependencies 2>&1';
-
-            $exitCode = self::runProcess($cmd, $channel, $jobId, (int)config('plugin_extend.composer_timeout', 600));
+            $exitCode = self::runProcess(
+                self::buildRequireCommand($targets),
+                $channel,
+                $jobId,
+                $timeout
+            );
 
             if ($exitCode === 0) {
-                // 复核依赖并刷新 last_job
-                $reload = self::gracefulReload();
+                // 收尾先于重载：SIGUSR1 会重启本消费进程，先重载可能让成功快照永远写不上（与 CoreUpgrade 同口径）。
                 self::persistLastJob($name, $jobId, 'success');
                 self::updateSnapshot($jobId, [
                     'status' => 'success',
                     'exit_code' => 0,
+                    'reloaded' => null,
+                    'message' => '依赖安装完成，正在平滑重载生效',
+                ]);
+                self::push($channel, 'done', ['status' => 'success', 'exit_code' => 0, 'reloaded' => null]);
+                // 重载可能直接终止当前 worker，必须先释放两把锁，避免运维锁挂到 TTL。
+                self::releaseLock($composerToken);
+                $composerToken = '';
+                MaintenanceService::releaseOperation($operationToken);
+                $operationToken = '';
+                $reload = self::gracefulReload();
+                self::updateSnapshot($jobId, [
                     'reloaded' => $reload['ok'],
                     'message' => $reload['ok'] ? '依赖安装完成，已平滑重载生效' : '依赖安装完成，需手动重启服务生效',
-                ]);
-                self::push($channel, 'done', [
-                    'status' => 'success',
-                    'exit_code' => 0,
-                    'reloaded' => $reload,
                 ]);
             } else {
                 self::persistLastJob($name, $jobId, 'failed');
@@ -395,8 +518,28 @@ class PluginComposerService
             self::updateSnapshot($jobId, ['status' => 'failed', 'message' => $e->getMessage()]);
             self::push($channel, 'done', ['status' => 'failed', 'exit_code' => -1, 'message' => $e->getMessage()]);
         } finally {
-            self::releaseLock();
+            self::releaseLock($composerToken);
+            MaintenanceService::releaseOperation($operationToken);
         }
+    }
+
+    /** 拼装 require 命令（插件安装与主程序升级共用）；调用方已探测过就传 $resolvedBin 复用，避免重复 spawn。 */
+    protected static function buildRequireCommand(array $targets, ?string $resolvedBin = null): string
+    {
+        if ($resolvedBin === null || $resolvedBin === '') {
+            $bin = trim((string)config('plugin_extend.composer_bin', 'composer')) ?: 'composer';
+            // 与探测保持一致：若 worker PATH 取不到配置命令，回退到实际定位到的绝对路径
+            [$composerOk, , $located] = self::locateComposer(true);
+            $resolvedBin = $composerOk ? $located : $bin;
+        }
+
+        $args = '';
+        foreach ($targets as $pkg => $constraint) {
+            $spec = $constraint !== '' ? "$pkg:$constraint" : $pkg;
+            $args .= ' ' . escapeshellarg($spec);
+        }
+        return escapeshellarg($resolvedBin) . ' require' . $args
+            . ' -n --no-progress --no-interaction --with-all-dependencies 2>&1';
     }
 
     /**
@@ -419,9 +562,11 @@ class PluginComposerService
      *
      * @param array $requires 已合并的 pkg => constraint（均来自主程序发布记录的声明依赖）
      * @param callable $onLine fn(string $line): void
+     * @param callable|null $heartbeat 无输出时的心跳
+     * @param bool $operationHeld 调用方是否已持有核心运维锁（核心升级任务传 true）
      * @return int 退出码（0 成功）
      */
-    public static function streamRequire(array $requires, callable $onLine, int $timeout = 0, ?callable $heartbeat = null): int
+    public static function streamRequire(array $requires, callable $onLine, int $timeout = 0, ?callable $heartbeat = null, bool $operationHeld = false): int
     {
         if (!$requires) {
             return 0;
@@ -458,29 +603,39 @@ class PluginComposerService
             return 0;
         }
 
-        // 与插件安装共用全局串行锁（改的是共享根 composer.json/lock）
-        $locked = Redis::set(self::LOCK_KEY, 'core_upgrade', 'EX', self::LOCK_TTL, 'NX');
-        if (!$locked) {
-            throw new ApiException('已有依赖安装任务正在进行，无法执行主程序依赖安装，请稍后重试');
+        // 核心升级已持有运维锁；其他调用方必须先抢锁，避免与备份/恢复并发修改 vendor。
+        $operationToken = '';
+        if (!$operationHeld) {
+            self::assertNoCoreOperation('安装主程序依赖');
+            $operationToken = Security::randomHex(8);
+            if (!MaintenanceService::acquireOperation($operationToken, max(MaintenanceService::OPERATION_LOCK_TTL, $timeout * 2))) {
+                throw new ApiException('其他核心运维任务正在执行，无法执行主程序依赖安装');
+            }
         }
 
-        try {
-            $bin = trim((string)config('plugin_extend.composer_bin', 'composer')) ?: 'composer';
-            // 与探测保持一致：worker PATH 取不到配置命令时回退到实际定位到的绝对路径
-            [$composerOk, , $resolvedBin] = self::locateComposer(true);
-            $bin = $composerOk ? $resolvedBin : $bin;
-
-            $args = '';
-            foreach ($targets as $pkg => $constraint) {
-                $spec = $constraint !== '' ? "$pkg:$constraint" : $pkg;
-                $args .= ' ' . escapeshellarg($spec);
+        // 与异步安装共用 Composer 锁；TTL 覆盖整个子进程预算，无输出时再由心跳续期。
+        $lockToken = Security::randomHex(8);
+        if (!RedisLock::acquire(self::LOCK_KEY, $lockToken, max(self::LOCK_TTL, $timeout + 120))) {
+            MaintenanceService::releaseOperation($operationToken);
+            throw new ApiException('已有依赖安装任务正在进行，无法执行主程序依赖安装，请稍后重试');
+        }
+        $composerHeartbeat = static function () use ($heartbeat, $lockToken, $timeout): void {
+            if ($heartbeat !== null) {
+                $heartbeat();
             }
-            $cmd = escapeshellarg($bin) . ' require' . $args
-                . ' -n --no-progress --no-interaction --with-all-dependencies 2>&1';
+            $ttl = max(self::LOCK_TTL, $timeout + 120);
+            if (!RedisLock::touch(self::LOCK_KEY, $lockToken, $ttl)
+                && (string)Redis::get(self::LOCK_KEY) !== $lockToken) {
+                throw new ApiException('Composer 锁已失效或被其他任务取得，已终止依赖安装');
+            }
+        };
 
-            return self::runProcessInternal($cmd, $onLine, $timeout, $heartbeat);
+        try {
+            // probeEnv 已定位过 composer，复用结果不再重复探测
+            return self::runProcessInternal(self::buildRequireCommand($targets, $env['composer_bin']), $onLine, $timeout, $composerHeartbeat);
         } finally {
-            self::releaseLock();
+            self::releaseLock($lockToken);
+            MaintenanceService::releaseOperation($operationToken);
         }
     }
 
@@ -606,7 +761,7 @@ class PluginComposerService
     {
         $isLinux = DIRECTORY_SEPARATOR === '/' && function_exists('posix_kill') && function_exists('posix_getppid');
         if ($isLinux) {
-            $pid = (function_exists('posix_getppid')) ? posix_getppid() : 0;
+            $pid = posix_getppid();
             $sig = defined('SIGUSR1') ? SIGUSR1 : 10;
             if ($pid > 0 && @posix_kill($pid, $sig)) {
                 return ['ok' => true, 'method' => 'sigusr1', 'message' => '已向主进程（pid ' . $pid . '）发送 SIGUSR1，worker 正在平滑重启。'];
@@ -741,13 +896,10 @@ class PluginComposerService
         PushService::toChannel($channel, $event, $data);
     }
 
-    protected static function releaseLock(): void
+    /** 释放串行锁：原子令牌比对，仅持有者可释放；空令牌绝不裸删，宁可等 TTL 过期。 */
+    protected static function releaseLock(string $token = ''): void
     {
-        try {
-            Redis::del(self::LOCK_KEY);
-        } catch (\Throwable $e) {
-            // 忽略，锁会随 TTL 自动释放
-        }
+        RedisLock::release(self::LOCK_KEY, $token);
     }
 
     /** 跑一条 shell 命令，返回 [退出码, 输出文本]。 */

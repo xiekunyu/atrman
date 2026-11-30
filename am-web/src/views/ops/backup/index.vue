@@ -277,7 +277,7 @@
     const contentType = response.headers.get('Content-Type') || ''
     if (!response.ok || contentType.includes('application/json')) {
       const result = await response.json().catch(() => null)
-      ElMessage.error(result?.msg || result?.message || '下载失败')
+      ElMessage.error(result?.msg || '下载失败')
       return
     }
 

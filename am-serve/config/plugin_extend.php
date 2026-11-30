@@ -34,6 +34,8 @@ return [
      *   composer_timeout  单次安装最长秒数，超时主动 kill
      *   composer_allowlist 包前缀白名单（如 ["tinywan/","topthink/"]）；空=一律拒绝（fail-closed）。
      *                     仅约束插件声明的依赖；主程序升级安装签名包声明的依赖不校验白名单
+     *                     —— 信任边界依赖 ReleaseManifestService::check 的市场签名 + sha256 完整性校验，
+     *                     若部署时升级来源改为非市场可信签名渠道，应在此补充白名单或审视 manifest.composer.require
      */
     'composer_enabled' => true,
     'composer_bin' => 'composer',

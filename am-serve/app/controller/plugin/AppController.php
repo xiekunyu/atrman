@@ -29,7 +29,7 @@ class AppController extends BaseController
     {
         $this->model = new Plugin();
     }
-#[Get('/plugin/app/index')]
+    #[Get('/plugin/app/index')]
     #[Permission(title: '插件列表', slug: 'system:plugin:index')]
     public function index(Request $request): Response
     {
@@ -103,7 +103,7 @@ class AppController extends BaseController
         ], $list);
         return success('', $data);
     }
-#[Get('/plugin/app/read')]
+    #[Get('/plugin/app/read')]
     #[Permission(title: '插件详情', slug: 'system:plugin:read')]
     public function read(Request $request): Response
     {
@@ -163,7 +163,7 @@ class AppController extends BaseController
 
         return success('', PluginManifestService::enrichPlugin($info));
     }
-#[Post('/plugin/app/auth')]
+    #[Post('/plugin/app/auth')]
     #[Permission(title: '保存插件可见范围', slug: 'system:plugin:auth')]
     public function auth(Request $request): Response
     {
@@ -190,7 +190,7 @@ class AppController extends BaseController
         $data['auth'] = $savedAuth;
         return success('保存成功', $data);
     }
-#[Post('/plugin/app/dependency/save')]
+    #[Post('/plugin/app/dependency/save')]
     #[Permission(title: '新增插件依赖', slug: 'system:plugin:dependency:save')]
     public function dependencySave(Request $request): Response
     {
@@ -212,7 +212,7 @@ class AppController extends BaseController
         $plugin = $this->saveDependencyList($plugin, $manifest, $dependencies);
         return success('保存成功', PluginManifestService::enrichPlugin($plugin));
     }
-#[Post('/plugin/app/dependency/update')]
+    #[Post('/plugin/app/dependency/update')]
     #[Permission(title: '更新插件依赖', slug: 'system:plugin:dependency:update')]
     public function dependencyUpdate(Request $request): Response
     {
@@ -243,7 +243,7 @@ class AppController extends BaseController
         $plugin = $this->saveDependencyList($plugin, $manifest, $dependencies);
         return success('保存成功', PluginManifestService::enrichPlugin($plugin));
     }
-#[Post('/plugin/app/dependency/delete')]
+    #[Post('/plugin/app/dependency/delete')]
     #[Permission(title: '删除插件依赖', slug: 'system:plugin:dependency:delete')]
     public function dependencyDelete(Request $request): Response
     {
@@ -296,7 +296,7 @@ class AppController extends BaseController
         $manifest['dependencies'] = array_values($dependencies);
         return PluginManifestService::savePluginManifest($plugin, $manifest);
     }
-#[Get('/plugin/app/checkName')]
+    #[Get('/plugin/app/checkName')]
     #[Permission(title: '检测应用标识', slug: 'system:plugin:save')]
     public function checkName(Request $request): Response
     {
@@ -306,7 +306,7 @@ class AppController extends BaseController
         }
         return success('', StoreService::checkIdentifier($name));
     }
-#[Post('/plugin/app/save')]
+    #[Post('/plugin/app/save')]
     #[Permission(title: '创建插件', slug: 'system:plugin:save')]
     public function save(Request $request): Response
     {
@@ -323,12 +323,12 @@ class AppController extends BaseController
         if (empty($fileId) || (string)$fileId === '0') {
             $data['icon'] = '';
         } else {
-            $file = File::find($fileId);
+            $file = File::findOrEmpty($fileId);
             if ($file->isEmpty()) {
                 return warning('图标不存在');
             }
             $iconFile = $file;
-            $data['icon'] = $file->url.$file->path;
+            $data['icon'] = $file->url . $file->path;
         }
 
         $pluginData = $this->buildCustomPluginData($data);
@@ -353,7 +353,7 @@ class AppController extends BaseController
         $result['scaffold_path'] = $pluginData['path'];
         return success('创建插件成功', $result);
     }
-#[Post('/plugin/app/update')]
+    #[Post('/plugin/app/update')]
     #[Permission(title: '更新插件', slug: 'system:plugin:update')]
     public function update(Request $request): Response
     {
@@ -381,13 +381,13 @@ class AppController extends BaseController
             $data['icon'] = '';
         } else {
             if (is_numeric($fileId)) {
-                $file = File::find($fileId);
+                $file = File::findOrEmpty($fileId);
                 if ($file->isEmpty()) {
                     return warning('图标不存在');
                 }
                 $iconFile = $file;
-                $data['icon'] = $file->url.$file->path;
-            }else{
+                $data['icon'] = $file->url . $file->path;
+            } else {
                 // 回显的是既有图标地址（非新选文件 id），保持原图标不变
                 unset($data['icon']);
             }
@@ -410,7 +410,7 @@ class AppController extends BaseController
 
         return success('更新插件成功', $info);
     }
-#[Post('/plugin/app/scaffold')]
+    #[Post('/plugin/app/scaffold')]
     #[Permission(title: '重新生成插件模板', slug: 'system:plugin:scaffold')]
     public function scaffold(Request $request): Response
     {
@@ -431,14 +431,14 @@ class AppController extends BaseController
         FileService::regenerateCustomPluginScaffold($manifest);
         return success('操作成功', PluginManifestService::enrichPlugin($info));
     }
-#[Post('/plugin/app/scan')]
+    #[Post('/plugin/app/scan')]
     #[Permission(title: '扫描插件', slug: 'system:plugin:scan')]
     public function scan(): Response
     {
         $list = array_map(fn($plugin) => PluginManifestService::enrichPlugin($plugin), PluginManager::scan());
         return success('扫描插件成功', $list, count($list));
     }
-#[Post('/plugin/app/install')]
+    #[Post('/plugin/app/install')]
     #[Permission(title: '安装插件', slug: 'system:plugin:install')]
     public function install(Request $request): Response
     {
@@ -446,7 +446,7 @@ class AppController extends BaseController
         $plugin = $this->refreshComposerSnapshot((string)$plugin->name) ?: $plugin;
         return success('安装插件成功', PluginManifestService::enrichPlugin($plugin));
     }
-#[Post('/plugin/app/package')]
+    #[Post('/plugin/app/package')]
     #[Permission(title: '生成插件安装包', slug: 'system:plugin:package')]
     public function package(Request $request): Response
     {
@@ -527,14 +527,14 @@ class AppController extends BaseController
 
         return $list;
     }
-#[Post('/plugin/app/backup')]
+    #[Post('/plugin/app/backup')]
     #[Permission(title: '备份插件', slug: 'system:plugin:backup')]
     public function backup(Request $request): Response
     {
         PluginManager::backup($this->getPluginName($request));
         return success('备份生成成功');
     }
-#[Post('/plugin/app/installPackage')]
+    #[Post('/plugin/app/installPackage')]
     #[Permission(title: '安装插件包', slug: 'system:plugin:installPackage')]
     public function installPackage(Request $request): Response
     {
@@ -577,7 +577,7 @@ class AppController extends BaseController
         $plugin = $this->refreshComposerSnapshot($name) ?: PluginManager::getPlugin($name);
         return success((string)$result['message'], array_merge($data, ['plugin' => PluginManifestService::enrichPlugin($plugin)]));
     }
-#[Post('/plugin/app/restorePackage')]
+    #[Post('/plugin/app/restorePackage')]
     #[Permission(title: '恢复插件备份', slug: 'system:plugin:installPackage')]
     public function restorePackage(Request $request): Response
     {
@@ -651,7 +651,7 @@ class AppController extends BaseController
         $fresh = $this->model->where('name', $name)->findOrEmpty();
         return $fresh->isEmpty() ? null : $fresh;
     }
-#[Post('/plugin/app/packageInspect')]
+    #[Post('/plugin/app/packageInspect')]
     #[Permission(title: '预检插件包', slug: 'system:plugin:installPackage')]
     public function packageInspect(Request $request): Response
     {
@@ -663,7 +663,7 @@ class AppController extends BaseController
         $zipPath = $this->getPackageFilePath($fileId);
         return success('预检插件包成功', PluginManager::inspectPackage($zipPath));
     }
-#[Post('/plugin/app/uninstall')]
+    #[Post('/plugin/app/uninstall')]
     #[Permission(title: '卸载插件', slug: 'system:plugin:uninstall')]
     public function uninstall(Request $request): Response
     {
@@ -672,7 +672,7 @@ class AppController extends BaseController
         if ($plugin->isEmpty()) {
             throw new ApiException('插件不存在');
         }
-        if (in_array((int)$plugin->status, [0, 2], true)) {
+        if (in_array((int)$plugin->status, PluginManager::UNINSTALLABLE_STATUSES, true)) {
             $confirmName = \normalizePluginName((string)$request->post('confirm_name', ''));
             if ($confirmName !== $name) {
                 return warning('请输入正确的插件标识后再卸载');
@@ -682,14 +682,14 @@ class AppController extends BaseController
         PluginManager::uninstall($name);
         return success('卸载成功，备份已生成');
     }
-#[Post('/plugin/app/enable')]
+    #[Post('/plugin/app/enable')]
     #[Permission(title: '启用插件', slug: 'system:plugin:enable')]
     public function enable(Request $request): Response
     {
         $plugin = PluginManager::enable($this->getPluginName($request));
         return $this->successWithGracefulReload('启用插件成功', $plugin);
     }
-#[Post('/plugin/app/disable')]
+    #[Post('/plugin/app/disable')]
     #[Permission(title: '禁用插件', slug: 'system:plugin:disable')]
     public function disable(Request $request): Response
     {
@@ -714,21 +714,21 @@ class AppController extends BaseController
         });
         return success($message . '，worker 正在后台平滑重启以跨进程生效', PluginManifestService::enrichPlugin($plugin));
     }
-#[Post('/plugin/app/reload')]
+    #[Post('/plugin/app/reload')]
     #[Permission(title: '重载插件', slug: 'system:plugin:reload')]
     public function reload(Request $request): Response
     {
         $plugin = PluginManager::reload($this->getPluginName($request));
         return success('重载插件成功', PluginManifestService::enrichPlugin($plugin));
     }
-#[Post('/plugin/app/composer/check')]
+    #[Post('/plugin/app/composer/check')]
     #[Permission(title: '检测插件依赖', slug: 'system:plugin:composer')]
     public function composerCheck(Request $request): Response
     {
         $state = PluginComposerService::check($this->getPluginName($request));
         return success('依赖检测完成', $state);
     }
-#[Post('/plugin/app/composer/install')]
+    #[Post('/plugin/app/composer/install')]
     #[Permission(title: '安装插件依赖', slug: 'system:plugin:composer')]
     public function composerInstall(Request $request): Response
     {
@@ -750,7 +750,7 @@ class AppController extends BaseController
         $job = PluginComposerService::dispatchInstall($name, $targets, (int)($this->userInfo['id'] ?? 0));
         return success('安装任务已提交', $job);
     }
-#[Get('/plugin/app/composer/status')]
+    #[Get('/plugin/app/composer/status')]
     #[Permission(title: '查询依赖安装进度', slug: 'system:plugin:composer')]
     public function composerStatus(Request $request): Response
     {
@@ -764,13 +764,12 @@ class AppController extends BaseController
         }
         return success('', $snap);
     }
-#[Post('/plugin/app/composer/reload')]
+    #[Post('/plugin/app/composer/reload')]
     #[Permission(title: '重载以生效依赖', slug: 'system:plugin:composer')]
     public function composerReload(): Response
     {
         return success('', PluginComposerService::gracefulReload());
     }
-
 
     /** 获取文件库中插件包的本地路径。 */
     protected function getPackageFilePath(int $fileId): string
@@ -856,7 +855,6 @@ class AppController extends BaseController
             'tags_ids' => normalizeIds($auth['tags_ids'] ?? []),
         ];
     }
-
 
     /** 返回补全元信息后的插件列表。 */
     protected function returnPluginListData(mixed $list): Response

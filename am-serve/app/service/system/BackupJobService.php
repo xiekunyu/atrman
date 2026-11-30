@@ -4,6 +4,7 @@ namespace app\service\system;
 
 use app\model\notify\NotifyMessage;
 use app\model\system\Backup;
+use app\service\plugin\CoreUpgradeService;
 use support\Log;
 use support\Redis;
 
@@ -11,11 +12,12 @@ use support\Redis;
  * 备份/恢复后台队列任务（信封队列 handler：system_backup_run / system_restore_run）。
  *
  * 设计口径：
- * - 两类任务共用一把串行锁：恢复内部会再做一次安全备份，与并发备份/恢复同时跑会互相
- *   覆盖工作目录与插件目录，抢不到锁直接判失败，不排队等待（由用户稍后重试）；
+ * - 两类任务与主程序升级、Composer 安装共用一把运维互斥锁：抢不到锁直接判失败，
+ *   不排队等待（由用户稍后重试），避免覆盖目录、导库或修改 vendor 互相干扰；
  * - handler 全程吞异常：覆盖目录/导库/mysqldump 都不具备盲目重试安全性，不能把异常抛给
  *   队列触发 max_attempts 次重投，失败终态落库/落快照，由用户人工决定是否再发起；
- * - 恢复期间置 MaintenanceService 维护标记，中间件拦截访客写请求；enter 失败 fail-closed；
+ * - 备份/恢复期间置 MaintenanceService 维护标记，中间件拦截访客写请求；enter 失败 fail-closed；
+ *   文件级心跳按 60s 续期运维锁与维护标记，任务超 TTL 也不会中途失锁；
  * - 终态给操作者发站内信；CLI 触发（operator=0）无收件人，只记日志。
  */
 class BackupJobService
@@ -23,12 +25,6 @@ class BackupJobService
     public const HANDLER_BACKUP = 'system_backup_run';
 
     public const HANDLER_RESTORE = 'system_restore_run';
-
-    /** 备份/恢复串行锁 */
-    private const LOCK_KEY = 'atrman:task:backup:lock';
-
-    /** 锁兜底 TTL：正常路径 finally 主动释放，此处只防进程被强杀 */
-    private const LOCK_TTL = 3600;
 
     /** 恢复任务快照键前缀（前端轮询 GET /sys/backup/task） */
     private const TASK_KEY_PREFIX = 'atrman:bg-task:restore:';
@@ -48,18 +44,32 @@ class BackupJobService
             return;
         }
 
+        // 所有核心运维任务共用锁；维护标记检查用于尽快拒绝，真正的互斥在 worker 抢锁时完成。
+        if (CoreUpgradeService::isMaintaining() || MaintenanceService::isActive() || MaintenanceService::isOperationActive()) {
+            $record = Backup::find($backupId);
+            if ($record) {
+                BackupService::markBackupFailed($record, '其他核心运维任务正在执行，请稍后重试');
+            }
+            self::notify($operatorUid, '系统备份未能开始', '其他核心运维任务正在执行，本次备份未运行，请稍后重新发起。', $backupId);
+            return;
+        }
+
         $token = self::acquireLock();
         if ($token === '') {
             $record = Backup::find($backupId);
             if ($record) {
-                BackupService::markBackupFailed($record, '已有备份或恢复任务在执行，请稍后重试');
+                BackupService::markBackupFailed($record, '已有升级、依赖安装、备份或恢复任务在执行，请稍后重试');
             }
-            self::notify($operatorUid, '系统备份未能开始', '已有备份或恢复任务在执行，本次备份未运行，请稍后重新发起。', $backupId);
+            self::notify($operatorUid, '系统备份未能开始', '已有核心运维任务在执行，本次备份未运行，请稍后重新发起。', $backupId);
             return;
         }
 
+        $maintenanceOn = false;
         try {
-            $record = BackupService::backupSystem($backupId);
+            // 备份也会读取全站文件与数据库，与恢复/升级一样需要挡住业务写请求。
+            MaintenanceService::enter('system_backup', '系统备份', $token);
+            $maintenanceOn = true;
+            $record = BackupService::backupSystem($backupId, self::heartbeat($token));
             self::notify(
                 $operatorUid,
                 '系统备份完成',
@@ -67,10 +77,19 @@ class BackupJobService
                 $backupId
             );
         } catch (\Throwable $e) {
-            // 失败态已由 backupSystem 回写占位行，这里只补通知与日志
+            // 未立起维护标记就失败：backupSystem 尚未开工，占位行不会自己转终态，在此兜底
+            if (!$maintenanceOn) {
+                $pending = Backup::find($backupId);
+                if ($pending) {
+                    BackupService::markBackupFailed($pending, $e->getMessage());
+                }
+            }
             Log::error('[后台任务] 系统备份失败 backup_id=' . $backupId . '：' . $e->getMessage());
             self::notify($operatorUid, '系统备份失败', '系统备份执行失败：' . mb_substr($e->getMessage(), 0, 200), $backupId);
         } finally {
+            if ($maintenanceOn) {
+                MaintenanceService::leave($token);
+            }
             self::releaseLock($token);
         }
     }
@@ -89,13 +108,22 @@ class BackupJobService
             return;
         }
 
+        if (CoreUpgradeService::isMaintaining() || MaintenanceService::isActive() || MaintenanceService::isOperationActive()) {
+            self::writeTaskSnapshot($jobId, [
+                'status' => 'failed',
+                'message' => '其他核心运维任务正在执行，请稍后重试',
+            ]);
+            self::notify($operatorUid, '系统恢复未能开始', '其他核心运维任务正在执行，本次恢复未运行，请稍后重新发起。', $backupId);
+            return;
+        }
+
         $token = self::acquireLock();
         if ($token === '') {
             self::writeTaskSnapshot($jobId, [
                 'status' => 'failed',
-                'message' => '已有备份或恢复任务在执行，请稍后重试',
+                'message' => '已有升级、依赖安装、备份或恢复任务在执行，请稍后重试',
             ]);
-            self::notify($operatorUid, '系统恢复未能开始', '已有备份或恢复任务在执行，本次恢复未运行，请稍后重新发起。', $backupId);
+            self::notify($operatorUid, '系统恢复未能开始', '已有核心运维任务在执行，本次恢复未运行，请稍后重新发起。', $backupId);
             return;
         }
 
@@ -108,10 +136,10 @@ class BackupJobService
             ]);
 
             // 维护标记立不住就不许开工：没有维护栏的覆盖/导库会让访客打到半恢复系统
-            MaintenanceService::enter('system_restore', '系统恢复');
+            MaintenanceService::enter('system_restore', '系统恢复', $token);
             $maintenanceOn = true;
 
-            $result = BackupService::restoreSystem($backupId);
+            $result = BackupService::restoreSystem($backupId, false, self::heartbeat($token));
             self::writeTaskSnapshot($jobId, [
                 'status' => 'success',
                 'message' => (string)($result['message'] ?? '系统恢复成功，请重启服务使新配置生效'),
@@ -129,7 +157,7 @@ class BackupJobService
             self::notify($operatorUid, '系统恢复失败', '系统恢复执行失败：' . mb_substr($e->getMessage(), 0, 200), $backupId);
         } finally {
             if ($maintenanceOn) {
-                MaintenanceService::leave();
+                MaintenanceService::leave($token);
             }
             self::releaseLock($token);
         }
@@ -158,7 +186,7 @@ class BackupJobService
     {
         try {
             $token = bin2hex(random_bytes(16));
-            $ok = Redis::set(self::LOCK_KEY, $token, 'EX', self::LOCK_TTL, 'NX');
+            $ok = MaintenanceService::acquireOperation($token);
             return $ok ? $token : '';
         } catch (\Throwable $e) {
             Log::error('[后台任务] 串行锁获取失败，按拒绝执行处理：' . $e->getMessage());
@@ -166,19 +194,26 @@ class BackupJobService
         }
     }
 
-    /** Lua compare-and-delete：仅持有者可释放，避免误删别的任务的锁。 */
+    /** 原子令牌比对释放：仅持有者可释放，避免误删别的任务的锁。 */
     private static function releaseLock(string $token): void
     {
-        try {
-            Redis::eval(
-                'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
-                1,
-                self::LOCK_KEY,
-                $token
-            );
-        } catch (\Throwable $e) {
-            Log::warning('[后台任务] 锁主动释放失败，等待 TTL 到期：' . $e->getMessage());
-        }
+        MaintenanceService::releaseOperation($token);
+    }
+
+    /**
+     * 生成文件级心跳闭包，供 copyDir/压缩/解压逐条目回调。
+     * 按 60s 节流，Redis 抖动只丢一次续期，不把健康任务打成失败。
+     */
+    private static function heartbeat(string $token): callable
+    {
+        $last = 0;
+        return function () use ($token, &$last): void {
+            if (time() - $last < 60) {
+                return;
+            }
+            $last = time();
+            MaintenanceService::renew($token);
+        };
     }
 
     /** 写恢复任务快照（合并 started_at 等既有字段）。 */

@@ -9,6 +9,7 @@ class File extends BaseModel
     protected $name = 'system_file';
 
     protected $json=['extends'];
+    protected $jsonAssoc = true;
 
     public function searchKeywordsAttr($model, $value)
     {

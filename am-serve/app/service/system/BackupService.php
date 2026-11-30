@@ -10,20 +10,23 @@ use app\service\plugin\PluginManifestService;
 use app\service\plugin\RestoreManifestService;
 use app\exception\ApiException;
 use app\model\plugin\App as Plugin;
-use app\model\plugin\Widget;
 use app\model\system\Backup;
-use app\model\system\Config;
 use app\model\system\File;
 use app\model\system\Migration;
-use app\model\system\Menu;
 use app\utils\Directory;
 use support\Log;
 use support\think\Db;
 use ZipArchive;
 
+/**
+ * 系统/插件备份与恢复服务。
+ *
+ * 系统备份含 plugin/config/vendor/public + 数据库导出 + 过滤后的 .env 密钥；
+ * 插件备份含插件目录 + restore.sql（配置/菜单/小部件/台账/业务表），并经 RestoreManifestService HMAC 签名。
+ * 恢复一律先校验（兼容性/验签）再落地，失败走安全备份或快照回滚。
+ */
 class BackupService
 {
-
     public static function pluginUninstallBackupWorkRoot(): string
     {
         return runtime_path() . '/plugin_uninstall_backup_work';
@@ -93,7 +96,7 @@ class BackupService
                 'database_summary' => $backupData['summary'],
                 'plugin_snapshot' => $plugin->toArray(),
                 'manifest' => $manifest ?? PluginManifestService::pluginManifestSnapshot($plugin),
-                'status' => 1,
+                'status' => Backup::STATUS_SUCCESS,
                 'error_message' => '',
             ]);
             self::linkFileToBackup($fileModel, $record);
@@ -106,11 +109,10 @@ class BackupService
                 @unlink($zipPath);
             }
             if (is_dir($workRoot)) {
-                Directory::removeDirWithin($workRoot, self::pluginUninstallBackupWorkRoot());
+                Directory::removeDirWithinBestEffort($workRoot, self::pluginUninstallBackupWorkRoot());
             }
         }
     }
-
 
     public static function collectPluginBackupData(Plugin $plugin, array $businessTables = []): array
     {
@@ -316,12 +318,13 @@ class BackupService
 
     public static function getPendingMigrations(string $pluginName, string $currentVersion, string $targetVersion, string $pluginRoot): array
     {
-        $info = self::buildMigrationInfo($pluginName, $currentVersion, $targetVersion, $pluginRoot);
-        $files = array_column(self::listMigrationFiles($pluginRoot), null, 'migration');
-        return array_values(array_map(
-            fn($item) => $item + ['path' => $files[$item['migration']]['path'] ?? ''],
-            $info['pending']
-        ));
+        // 分类复用 buildMigrationInfo（一次扫描一次哈希）；路径按清单文件名派生，不另起扫描
+        $root = self::migrationRoot($pluginRoot);
+        $pending = self::buildMigrationInfo($pluginName, $currentVersion, $targetVersion, $pluginRoot)['pending'];
+        return array_map(
+            static fn(array $item): array => $item + ['path' => $root . '/' . $item['migration']],
+            $pending
+        );
     }
 
     /** 执行插件升级迁移：legacy SQL pending 清单经包装执行；新式 PHP 迁移目录由 Phinx 按台账判重执行。 */
@@ -405,6 +408,25 @@ class BackupService
             throw new ApiException('备份清单文件不存在');
         }
         $data = json_decode(file_get_contents($path), true);
+        if (!is_array($data)) {
+            throw new ApiException('备份清单解析失败');
+        }
+        return $data;
+    }
+
+    /** 直接从 zip 读 backup_manifest.json（不解压）：上传解析用，避免为读一个小文件整包落盘再删。 */
+    public static function readBackupManifestFromZip(string $zipPath): array
+    {
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath) !== true) {
+            throw new ApiException('备份包打开失败');
+        }
+        $raw = $zip->getFromName('backup_manifest.json');
+        $zip->close();
+        if ($raw === false) {
+            throw new ApiException('备份清单文件不存在');
+        }
+        $data = json_decode($raw, true);
         if (!is_array($data)) {
             throw new ApiException('备份清单解析失败');
         }
@@ -611,8 +633,9 @@ class BackupService
      *
      * @param int|null $recordId 队列异步模式传入的占位备份记录 id（status=pending）；
      *                           为空走同步旧行为（自建记录，供升级安全网等内部调用）
+     * @param callable|null $onProgress 逐文件/逐条目回调，供长任务心跳续运维锁与维护标记
      */
-    public static function backupSystem(?int $recordId = null): Backup
+    public static function backupSystem(?int $recordId = null, ?callable $onProgress = null): Backup
     {
         if (!class_exists(ZipArchive::class)) {
             throw new ApiException('当前 PHP 环境未安装 ZipArchive 扩展');
@@ -649,7 +672,7 @@ class BackupService
                 $sourceDir = base_path() . '/' . $dir;
                 if (is_dir($sourceDir)) {
                     $exclude = ($dir === 'public') ? ['backup'] : [];
-                    Directory::copyDir($sourceDir, $workRoot . '/' . $dir, $exclude);
+                    Directory::copyDir($sourceDir, $workRoot . '/' . $dir, $exclude, $onProgress);
                 }
             }
 
@@ -699,7 +722,7 @@ class BackupService
             );
 
             // 6. 打包到临时 zip
-            FileService::compressDirectory($workRoot, $tempZipPath);
+            FileService::compressDirectory($workRoot, $tempZipPath, '', $onProgress);
 
             // 7. 通过 UploadService 存入 storage/backup/ 目录（不限制文件大小）
             $fileModel = UploadService::saveLocalFile($tempZipPath, [
@@ -743,9 +766,7 @@ class BackupService
             if ($placeholder) {
                 // 异步模式：占位行转为失败态保留，供前端展示原因；已生成的物理文件仍清理
                 self::markBackupFailed($placeholder, $e->getMessage());
-                if ($fileModel) {
-                    $fileModel->delete();
-                }
+                self::rollbackFailedBackup(null, $fileModel);
             } else {
                 self::rollbackFailedBackup($record, $fileModel);
             }
@@ -756,7 +777,7 @@ class BackupService
                 @unlink($tempZipPath);
             }
             if (is_dir($workRoot)) {
-                Directory::removeDirWithin($workRoot, self::systemBackupWorkRoot());
+                Directory::removeDirWithinBestEffort($workRoot, self::systemBackupWorkRoot());
             }
         }
     }
@@ -823,7 +844,6 @@ class BackupService
         ];
     }
 
-    /** 从备份记录恢复系统。 */
     /**
      * 解析备份记录的本地绝对路径，基准恒为 public_path()。
      *
@@ -844,7 +864,8 @@ class BackupService
         }
     }
 
-    public static function restoreSystem(int $backupId, bool $skipSafetyBackup = false): array
+    /** 从备份记录恢复系统。$onProgress 同 backupSystem，供心跳续期。 */
+    public static function restoreSystem(int $backupId, bool $skipSafetyBackup = false, ?callable $onProgress = null): array
     {
         $backup = Backup::findOrEmpty($backupId);
         if ($backup->isEmpty()) {
@@ -871,11 +892,11 @@ class BackupService
             throw new ApiException('备份文件不在本地储存中或已被删除');
         }
 
-        return self::restoreSystemFromZip($localPath, $backupId, $skipSafetyBackup);
+        return self::restoreSystemFromZip($localPath, $backupId, $skipSafetyBackup, $onProgress);
     }
 
-    /** 从 zip 文件恢复系统。 */
-    public static function restoreSystemFromZip(string $zipPath, ?int $backupId = null, bool $skipSafetyBackup = false): array
+    /** 从 zip 文件恢复系统。$onProgress 同 backupSystem，供心跳续期。 */
+    public static function restoreSystemFromZip(string $zipPath, ?int $backupId = null, bool $skipSafetyBackup = false, ?callable $onProgress = null): array
     {
         if (!is_file($zipPath)) {
             throw new ApiException('备份包不存在');
@@ -889,7 +910,8 @@ class BackupService
         Directory::ensureDir($extractDir);
 
         try {
-            FileService::extractZipSafely($zipPath, $extractDir);
+            // 备份包含 vendor/上传文件，体量远超插件安装包，走备份口径限额
+            FileService::extractBackupZipSafely($zipPath, $extractDir, $onProgress);
 
             // 读取备份清单
             $backupManifest = self::readBackupManifest($extractDir);
@@ -901,7 +923,7 @@ class BackupService
             }
 
             // 恢复前自动备份当前系统（安全网）；回滚场景跳过，避免递归生成安全备份
-            $safetyBackup = $skipSafetyBackup ? null : self::backupSystem();
+            $safetyBackup = $skipSafetyBackup ? null : self::backupSystem(null, $onProgress);
 
             try {
                 // 覆盖目录
@@ -913,7 +935,7 @@ class BackupService
                         if (is_dir($targetDir)) {
                             Directory::removeDir($targetDir);
                         }
-                        Directory::copyDir($sourceDir, $targetDir);
+                        Directory::copyDir($sourceDir, $targetDir, [], $onProgress);
                     }
                 }
 
@@ -969,7 +991,7 @@ class BackupService
                     $rollbackFailed = null;
                     try {
                         // 回滚不再创建新的安全备份，防止递归链
-                        self::restoreSystem((int)$safetyBackup->id, true);
+                        self::restoreSystem((int)$safetyBackup->id, true, $onProgress);
                     } catch (\Throwable $rollbackError) {
                         $rollbackFailed = $rollbackError;
                         Log::error('系统恢复回滚失败，需人工处理。safety_backup_id=' . $safetyBackup->id . '；原因：' . $rollbackError->getMessage());
@@ -983,7 +1005,7 @@ class BackupService
             }
         } finally {
             if (is_dir($workRoot)) {
-                Directory::removeDirWithin($workRoot, self::systemBackupWorkRoot());
+                Directory::removeDirWithinBestEffort($workRoot, self::systemBackupWorkRoot());
             }
         }
     }
@@ -1006,12 +1028,17 @@ class BackupService
         $fileModel->save(['extends' => $extends]);
     }
 
+    /** 失败备份清理：记录软删，物理 zip 必须同步删除，否则 storage/backup 孤儿累积。 */
     private static function rollbackFailedBackup(?Backup $record, ?File $fileModel): void
     {
         if ($record) {
             $record->delete();
         }
         if ($fileModel) {
+            $localPath = self::resolveBackupLocalPath($fileModel);
+            if ($localPath !== null && is_file($localPath)) {
+                @unlink($localPath);
+            }
             $fileModel->delete();
         }
     }

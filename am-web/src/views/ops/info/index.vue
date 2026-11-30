@@ -17,7 +17,9 @@
           </p>
         </div>
         <ElSpace wrap>
-          <ElTag type="info" effect="plain" size="large" class="text-sm">{{ updatedAt || '-' }}</ElTag>
+          <ElTag type="info" effect="plain" size="large" class="text-sm">{{
+            updatedAt || '-'
+          }}</ElTag>
           <ElButton type="primary" :loading="loading" @click="loadAll">
             <ArtSvgIcon icon="ri:refresh-line" class="mr-1" />
             刷新
@@ -47,27 +49,37 @@
           </div>
         </div>
         <ElSpace wrap align="center" class="update-actions" :size="10">
-          <ElButton
-            type="primary"
-            plain
-            :loading="planning"
-            :disabled="running"
-            @click="loadPlan"
-          >
+          <ElButton type="primary" plain :loading="planning" :disabled="running" @click="loadPlan">
             <ArtSvgIcon icon="ri:refresh-line" class="mr-1" />
             检查更新
+          </ElButton>
+          <ElButton plain :disabled="running" @click="coreComposerVisible = true">
+            <ArtSvgIcon icon="ri:stack-line" class="mr-1" />
+            检测依赖
           </ElButton>
           <template v-if="hasPlan">
             <ElRadioGroup v-model="strategy" :disabled="running">
               <ElRadioButton value="merged">合并执行</ElRadioButton>
               <ElRadioButton value="sequential">逐级执行</ElRadioButton>
             </ElRadioGroup>
-            <ElButton type="danger" :loading="running" :disabled="!canExecute" @click="handleExecute">
+            <ElRadioGroup v-model="composerMode" :disabled="running">
+              <ElRadioButton value="inline">在线装依赖</ElRadioButton>
+              <ElRadioButton value="manual">稍后装依赖</ElRadioButton>
+            </ElRadioGroup>
+            <ElButton
+              type="danger"
+              :loading="running"
+              :disabled="!canExecute"
+              @click="handleExecute"
+            >
               <ArtSvgIcon icon="ri:rocket-line" class="mr-1" />
               {{ running ? '升级执行中' : '开始升级' }}
             </ElButton>
-            <span v-if="needComposerInstall && !envReady" class="exec-hint">
-              需在线安装依赖，请先处理环境问题
+            <span
+              v-if="needComposerInstall && !envReady && composerMode === 'inline'"
+              class="exec-hint"
+            >
+              环境未就绪：依赖将在升级完成后提示检测安装，不阻断升级
             </span>
           </template>
         </ElSpace>
@@ -135,7 +147,9 @@
           <div class="sub-title">
             <span>执行环境与内容</span>
           </div>
-          <p class="sub-desc">依赖需在线安装时，四项环境检查必须全部通过。</p>
+          <p class="sub-desc"
+            >在线安装依赖需四项环境检查全部通过；环境未就绪或选择「稍后装依赖」时，升级完成后在本页检测并单独安装。</p
+          >
           <div class="kv-list">
             <div class="kv-item">
               <span class="kv-item__label">目标版本</span>
@@ -236,6 +250,16 @@
       </div>
       <div v-if="!running && showRetry" class="mt-3">
         <ElButton type="primary" plain @click="loadPlan">重新检查更新</ElButton>
+        <ElButton
+          v-if="doneOk && (pendingComposerCount || composerWarning)"
+          type="warning"
+          plain
+          @click="coreComposerVisible = true"
+        >
+          检测并安装依赖<template v-if="pendingComposerCount"
+            >（{{ pendingComposerCount }} 个待装）</template
+          >
+        </ElButton>
       </div>
     </ElCard>
 
@@ -563,7 +587,12 @@
         <ArtSvgIcon icon="ri:checkbox-circle-fill" class="restart-reload__icon" />
         <p class="restart-reload__title">升级完成，正在重启服务</p>
         <p class="restart-reload__desc">
-          {{ reloadCountdown > 0 ? `${reloadCountdown} 秒后自动重载页面…` : '正在重载页面…' }}
+          <template v-if="pendingComposerCount || composerWarning">
+            还有依赖待安装，建议重载页面后在「检测依赖」中处理。
+          </template>
+          <template v-else>
+            {{ reloadCountdown > 0 ? `${reloadCountdown} 秒后自动重载页面…` : '正在重载页面…' }}
+          </template>
         </p>
       </div>
       <template #footer>
@@ -572,6 +601,9 @@
         </ElButton>
       </template>
     </ElDialog>
+
+    <!-- 主程序依赖检测/单独安装：复用插件依赖弹窗（scope=core 走升级接口） -->
+    <PluginComposerDialog v-model="coreComposerVisible" scope="core" />
   </div>
 </template>
 
@@ -581,6 +613,7 @@
   import { useUserStore } from '@/store/modules/user'
   import infoApi from '@/api/ops/info'
   import upgradeApi from '@/api/system/upgrade'
+  import PluginComposerDialog from '@/views/plugin/mine/modules/plugin-composer-dialog.vue'
 
   defineOptions({ name: 'SystemInfo' })
 
@@ -678,6 +711,12 @@
   const maintaining = ref(false)
 
   const strategy = ref<Strategy>('merged')
+  // 依赖安装模式：inline 任务内在线安装（默认）/ manual 跳过后单独安装
+  const composerMode = ref<'inline' | 'manual'>('inline')
+  const coreComposerVisible = ref(false)
+  // 完成态的待装依赖数 / 安装失败告警：驱动「检测并安装依赖」入口与重载弹窗不自动倒计时
+  const pendingComposerCount = ref(0)
+  const composerWarning = ref('')
   const jobId = ref('')
   const logLines = ref<string[]>([])
   const shownCount = ref(0)
@@ -708,6 +747,11 @@
     clearReloadTimer()
     reloadCountdown.value = 5
     reloadVisible.value = true
+    // 有待装依赖/安装告警时不自动重载：保留完成页供用户处理依赖，倒计时归零放行手动按钮
+    if (pendingComposerCount.value > 0 || composerWarning.value !== '') {
+      reloadCountdown.value = 0
+      return
+    }
     reloadTimer = setInterval(() => {
       reloadCountdown.value -= 1
       if (reloadCountdown.value <= 0) doReloadPage()
@@ -747,13 +791,10 @@
       Boolean(env.value.vendor_writable)
   )
   const needComposerInstall = computed(() => composerList.value.length > 0)
+  // 环境门槛不再阻断升级：环境未就绪时后端自动降级为「升级完成 + 依赖待装提示」，
+  // 也可主动选「稍后装依赖」；依赖经本页「检测依赖」单独安装
   const canExecute = computed(
-    () =>
-      isSuperAdmin.value &&
-      hasPlan.value &&
-      !running.value &&
-      plan.value.mode === 'delta' &&
-      (!needComposerInstall.value || envReady.value)
+    () => isSuperAdmin.value && hasPlan.value && !running.value && plan.value.mode === 'delta'
   )
 
   // 包未声明差异清单时，执行会按包内实际文件全量覆盖，计划里不能把数量当成 0
@@ -866,13 +907,12 @@
   ])
 
   const runStatusTag = computed(() => {
-    const map: Record<string, { text: string; type: 'success' | 'warning' | 'danger' | 'info' }> =
-      {
-        queued: { text: '排队中', type: 'info' },
-        running: { text: '执行中', type: 'warning' },
-        success: { text: '升级成功', type: 'success' },
-        failed: { text: '升级失败', type: 'danger' }
-      }
+    const map: Record<string, { text: string; type: 'success' | 'warning' | 'danger' | 'info' }> = {
+      queued: { text: '排队中', type: 'info' },
+      running: { text: '执行中', type: 'warning' },
+      success: { text: '升级成功', type: 'success' },
+      failed: { text: '升级失败', type: 'danger' }
+    }
     return map[runStatus.value] || { text: '准备中', type: 'info' as const }
   })
 
@@ -985,8 +1025,10 @@
     doneMessage.value = ''
     doneOk.value = false
     showRetry.value = false
+    pendingComposerCount.value = 0
+    composerWarning.value = ''
     try {
-      const job: any = await upgradeApi.execute(strategy.value)
+      const job: any = await upgradeApi.execute(strategy.value, composerMode.value)
       jobId.value = job?.job_id || ''
       await pollOnce()
       startPoll()
@@ -1060,6 +1102,8 @@
     doneOk.value = snap.status === 'success'
     doneMessage.value = String(snap.message || (doneOk.value ? '升级完成' : '升级失败'))
     showRetry.value = true
+    pendingComposerCount.value = Object.keys(snap.composer_pending || {}).length
+    composerWarning.value = String(snap.composer_warning || '')
     if (!doneOk.value) return
     if (snap.reloaded === false) {
       doneMessage.value += '（未能自动重载，请手动重启服务）'

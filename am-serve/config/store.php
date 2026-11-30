@@ -13,6 +13,10 @@ return [
     // 远程请求超时时间（秒）
     'remote_timeout' => (int)env('STORE_REMOTE_TIMEOUT', 30),
 
+    // 单次主程序升级总预算（秒）：超时自动回滚并释放升级锁/解除维护。
+    // 含整站备份+下载+迁移+依赖安装；大站点（库大/包大/网络慢）可适当调大
+    'upgrade_timeout' => (int)env('STORE_UPGRADE_TIMEOUT', 300),
+
     // 建连超时（秒）：复用的 keep-alive 连接被网关回收后，靠它在建连阶段快速失败而非干等到总超时
     'remote_connect_timeout' => (int)env('STORE_REMOTE_CONNECT_TIMEOUT', 3),
 

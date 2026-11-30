@@ -54,9 +54,16 @@ export default {
     return request.post<Api.Common.ApiData>({
       url: '/pub/system/upload',
       data: formData,
+      // 上传耗时不可控（大文件/慢上行/服务端转存云存储），不走全局 15s 超时
+      timeout: 0,
       onUploadProgress: (progressEvent) => {
         if (progressEvent.total && onProgress) {
-          const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total)
+          // XHR 进度只代表浏览器发完字节，服务端仍在收包/算 MD5/转存云存储；
+          // 封顶 99，100% 留给上传成功响应后设置，避免虚显完成
+          const percent = Math.min(
+            99,
+            Math.round((progressEvent.loaded * 100) / progressEvent.total)
+          )
           onProgress(percent)
         }
       }

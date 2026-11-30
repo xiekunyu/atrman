@@ -6,6 +6,7 @@ use app\basic\BaseController;
 use app\exception\ApiException;
 use app\service\plugin\CoreUpgradeService;
 use app\attribute\Permission;
+use app\service\plugin\PluginComposerService;
 use app\service\plugin\StoreService;
 use support\annotation\route\Get;
 use support\annotation\route\Post;
@@ -22,14 +23,14 @@ use support\Response;
 class StoreController extends BaseController
 {
     // ─────────────────────── 应用浏览与安装 ───────────────────────
-#[Get('/plugin/store/index')]
+    #[Get('/plugin/store/index')]
     #[Permission(title: '应用列表', slug: 'system:store:index')]
     public function index(Request $request): Response
     {
         $result = StoreService::getList($request->get());
         return success('', $result['list'], $result['total'], $result['page']);
     }
-#[Get('/plugin/store/read')]
+    #[Get('/plugin/store/read')]
     #[Permission(title: '应用详情', slug: 'system:store:read')]
     public function read(Request $request): Response
     {
@@ -44,13 +45,13 @@ class StoreController extends BaseController
         }
         return success('', $detail);
     }
-#[Get('/plugin/store/categories')]
+    #[Get('/plugin/store/categories')]
     #[Permission(title: '分类列表', slug: 'system:store:categories')]
     public function categories(Request $request): Response
     {
         return success('', StoreService::getCategories());
     }
-#[Get('/plugin/store/versions')]
+    #[Get('/plugin/store/versions')]
     #[Permission(title: '版本历史', slug: 'system:store:read')]
     public function versions(Request $request): Response
     {
@@ -60,7 +61,7 @@ class StoreController extends BaseController
         }
         return success('', StoreService::getVersions($appId));
     }
-#[Post('/plugin/store/install')]
+    #[Post('/plugin/store/install')]
     #[Permission(title: '安装应用', slug: 'system:store:install')]
     public function install(Request $request): Response
     {
@@ -81,7 +82,7 @@ class StoreController extends BaseController
         }
         return success($result['message'], $result['data']);
     }
-#[Post('/plugin/store/update')]
+    #[Post('/plugin/store/update')]
     #[Permission(title: '更新应用', slug: 'system:store:update')]
     public function update(Request $request): Response
     {
@@ -107,7 +108,7 @@ class StoreController extends BaseController
         }
         return success($result['message'], $result['data']);
     }
-#[Get('/plugin/store/update/preflight')]
+    #[Get('/plugin/store/update/preflight')]
     #[Permission(title: '升级预检', slug: 'system:store:update')]
     public function updatePreflight(Request $request): Response
     {
@@ -117,13 +118,13 @@ class StoreController extends BaseController
         }
         return success('', StoreService::updatePreflight($appId));
     }
-#[Get('/plugin/store/check-update')]
+    #[Get('/plugin/store/check-update')]
     #[Permission(title: '检查更新', slug: 'system:store:checkUpdate')]
     public function checkUpdate(Request $request): Response
     {
         return success('', StoreService::checkAllUpdates());
     }
-#[Get('/plugin/store/system-update')]
+    #[Get('/plugin/store/system-update')]
     #[Permission(title: '系统更新检查', slug: 'system:store:systemUpdate')]
     public function systemUpdate(Request $request): Response
     {
@@ -158,14 +159,15 @@ class StoreController extends BaseController
         }
 
         $strategy = (string)$request->post('strategy', 'merged');
+        $composerMode = (string)$request->post('composer_mode', 'inline');
         try {
-            $job = CoreUpgradeService::execute($strategy, (int)($this->userInfo['id'] ?? 0));
+            $job = CoreUpgradeService::execute($strategy, (int)($this->userInfo['id'] ?? 0), $composerMode);
         } catch (ApiException $e) {
             return warning($e->getMessage());
         }
         return success('升级任务已提交，正在后台执行', $job);
     }
-#[Get('/plugin/store/system-update/status')]
+    #[Get('/plugin/store/system-update/status')]
     #[Permission(title: '主程序升级进度', slug: 'system:store:systemUpdateStatus')]
     public function systemUpdateStatus(Request $request): Response
     {
@@ -180,8 +182,41 @@ class StoreController extends BaseController
         return success('', $status);
     }
 
+    /**
+     * 主程序依赖检测（纯离线：manifest 声明对照 vendor 已装版本，不跑 composer）
+     */
+    #[Get('/plugin/store/system-update/composer/check')]
+    #[Permission(title: '检测主程序依赖', slug: 'system:store:systemUpdateComposer')]
+    public function systemUpdateComposerCheck(): Response
+    {
+        return success('', PluginComposerService::checkCore());
+    }
+
+    /**
+     * 主程序依赖单独安装（投递异步安装任务，与插件依赖共用队列执行体；仅超管）
+     */
+    #[Post('/plugin/store/system-update/composer/install')]
+    #[Permission(title: '安装主程序依赖', slug: 'system:store:systemUpdateComposer')]
+    public function systemUpdateComposerInstall(Request $request): Response
+    {
+        // 与执行升级同口径：RBAC 超管判定，不用 JWT 的 is_admin
+        if (!isSuperAdmin((int)($this->userInfo['id'] ?? 0))) {
+            return warning('仅超级管理员可安装主程序依赖');
+        }
+        $targets = (array)$request->post('targets', []);
+        if (!$targets) {
+            return warning('请指定要安装的依赖');
+        }
+        try {
+            $job = PluginComposerService::dispatchCoreInstall($targets, (int)($this->userInfo['id'] ?? 0));
+        } catch (ApiException $e) {
+            return warning($e->getMessage());
+        }
+        return success('安装任务已提交', $job);
+    }
+
     // ─────────────────────── 市场账号 ───────────────────────
-#[Post('/plugin/store/market/login')]
+    #[Post('/plugin/store/market/login')]
     #[Permission(title: '绑定市场账号', slug: 'system:store:market:login')]
     public function marketLogin(Request $request): Response
     {
@@ -195,13 +230,13 @@ class StoreController extends BaseController
         }
         return success('绑定成功', $status);
     }
-#[Get('/plugin/store/market/status')]
+    #[Get('/plugin/store/market/status')]
     #[Permission(title: '市场账号状态', slug: 'system:store:market:status')]
     public function marketStatus(Request $request): Response
     {
         return success('', StoreService::marketStatus());
     }
-#[Post('/plugin/store/market/logout')]
+    #[Post('/plugin/store/market/logout')]
     #[Permission(title: '解绑市场账号', slug: 'system:store:market:logout')]
     public function marketLogout(Request $request): Response
     {
@@ -210,13 +245,13 @@ class StoreController extends BaseController
     }
 
     // ─────────────────────── 授权管理（付费应用） ───────────────────────
-#[Get('/plugin/store/license/index')]
+    #[Get('/plugin/store/license/index')]
     #[Permission(title: '授权列表', slug: 'system:store:license:index')]
     public function licenseIndex(Request $request): Response
     {
         return success('', StoreService::licenseList());
     }
-#[Post('/plugin/store/license/refresh')]
+    #[Post('/plugin/store/license/refresh')]
     #[Permission(title: '刷新授权', slug: 'system:store:license:refresh')]
     public function licenseRefresh(Request $request): Response
     {

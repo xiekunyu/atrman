@@ -9,6 +9,11 @@ use app\model\plugin\App as Plugin;
 
 class PluginManifestService
 {
+    /**
+     * manifest 与插件表共享字段。注意 entry/manage_entry/open_mode 并非 plugin_app 独立列
+     * （仅存于 manifest JSON，ORM 落库时自动丢弃）；列在此处是为 buildCustomPluginData
+     * 把它们从表单数据合并进 manifest，勿按“数据库列”理解。
+     */
     protected const MANIFEST_DB_FIELDS = [
         'name', 'title', 'icon', 'type', 'version', 'description', 'author',
         'path', 'entry', 'manage_entry', 'open_mode',
@@ -277,7 +282,7 @@ class PluginManifestService
         if (is_array($rawRequire)) {
             foreach ($rawRequire as $pkg => $constraint) {
                 $pkg = trim((string)$pkg);
-                if ($pkg === '' || !is_string($pkg)) {
+                if ($pkg === '') {
                     continue;
                 }
                 $require[$pkg] = is_string($constraint) ? trim($constraint) : (string)$constraint;
@@ -533,4 +538,3 @@ class PluginManifestService
         return array_merge($manifest, $overwrite);
     }
 }
-

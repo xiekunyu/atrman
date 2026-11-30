@@ -1,7 +1,7 @@
 <template>
   <ElDialog
     :model-value="modelValue"
-    title="安装插件依赖（Composer）"
+    :title="scope === 'core' ? '安装主程序依赖（Composer）' : '安装插件依赖（Composer）'"
     width="720px"
     align-center
     :close-on-click-modal="!installing"
@@ -11,8 +11,14 @@
   >
     <div class="composer-dialog">
       <div class="dialog-subtitle">
-        插件「{{ plugin?.title || plugin?.name }}」的 Composer 依赖检测与一键安装。安装将合并到基座
-        vendor，成功后需重载 worker 才能生效。
+        <template v-if="scope === 'core'">
+          当前主程序版本声明的 Composer 依赖检测与单独安装。安装将合并到基座 vendor，成功后需重载
+          worker 才能生效。
+        </template>
+        <template v-else>
+          插件「{{ plugin?.title || plugin?.name }}」的 Composer
+          依赖检测与一键安装。安装将合并到基座 vendor，成功后需重载 worker 才能生效。
+        </template>
       </div>
 
       <!-- 环境探测横幅 -->
@@ -25,12 +31,19 @@
         />
         <ul class="env-detail">
           <li>
-            Composer：{{ env.composer_installed ? `已安装 ${env.composer_version || ''}（${env.composer_bin}）` : '未检测到' }}
+            Composer：{{
+              env.composer_installed
+                ? `已安装 ${env.composer_version || ''}（${env.composer_bin}）`
+                : '未检测到'
+            }}
             <span v-if="!env.composer_installed && env.composer_probe_error" class="env-warn">
               （探测失败原因：{{ env.composer_probe_error }}）
             </span>
           </li>
-          <li>PHP 版本：{{ env.php_version }}{{ state.php_ok === false ? '（不满足基座要求）' : '' }}</li>
+          <li
+            >PHP 版本：{{ env.php_version
+            }}{{ state.php_ok === false ? '（不满足基座要求）' : '' }}</li
+          >
           <li>proc_open：{{ env.proc_open_available ? '可用' : '已禁用' }}</li>
           <li>vendor / composer.json 可写：{{ env.vendor_writable ? '是' : '否' }}</li>
           <li>
@@ -71,14 +84,22 @@
             </template>
           </ElTableColumn>
         </ElTable>
-        <ElEmpty v-else description="该插件未声明 Composer 依赖" :image-size="60" />
+        <ElEmpty
+          v-else
+          :description="
+            scope === 'core' ? '当前核心版本未声明 Composer 依赖' : '该插件未声明 Composer 依赖'
+          "
+          :image-size="60"
+        />
       </div>
 
       <!-- 安装进度（终端式实时输出） -->
       <div v-if="jobId" class="terminal-block">
         <div class="block-head">
           <span class="block-title">安装输出</span>
-          <ElTag :type="runStatusTag.type" size="small" effect="dark">{{ runStatusTag.text }}</ElTag>
+          <ElTag :type="runStatusTag.type" size="small" effect="dark">{{
+            runStatusTag.text
+          }}</ElTag>
         </div>
         <div ref="terminalRef" class="terminal">
           <div v-for="(line, index) in logLines" :key="index" class="terminal-line">{{ line }}</div>
@@ -108,12 +129,7 @@
       >
         安装缺失依赖
       </ElButton>
-      <ElButton
-        v-if="showReload"
-        type="warning"
-        :loading="reloading"
-        @click="manualReload"
-      >
+      <ElButton v-if="showReload" type="warning" :loading="reloading" @click="manualReload">
         触发重载生效
       </ElButton>
     </template>
@@ -124,19 +140,22 @@
   import { computed, nextTick, ref, watch } from 'vue'
   import { ElMessage } from 'element-plus'
   import pluginApi from '@/api/plugin/app'
+  import upgradeApi from '@/api/system/upgrade'
   import type { PluginRecord } from '@/utils/plugin'
 
   interface Props {
     modelValue: boolean
     plugin?: PluginRecord
+    /** core=主程序声明依赖（检测/安装走升级接口，无需 plugin）；默认 plugin */
+    scope?: 'plugin' | 'core'
   }
 
   interface Emits {
     (e: 'update:modelValue', value: boolean): void
-    (e: 'success', plugin: PluginRecord): void
+    (e: 'success', plugin?: PluginRecord): void
   }
 
-  const props = defineProps<Props>()
+  const props = withDefaults(defineProps<Props>(), { scope: 'plugin' })
   const emit = defineEmits<Emits>()
 
   type EnvInfo = Record<string, any>
@@ -158,6 +177,7 @@
   const terminalRef = ref<HTMLElement>()
 
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pollFailures = 0
 
   const rows = computed(() => {
     const requires = state.value.requires || {}
@@ -226,7 +246,9 @@
     const missing = state.value.missing || {}
     const incompatible = state.value.incompatible || {}
     Object.keys(missing).forEach((pkg) => (targets[pkg] = String(missing[pkg] || '')))
-    Object.keys(incompatible).forEach((pkg) => (targets[pkg] = String(incompatible[pkg]?.want || '')))
+    Object.keys(incompatible).forEach(
+      (pkg) => (targets[pkg] = String(incompatible[pkg]?.want || ''))
+    )
     return targets
   })
 
@@ -262,7 +284,7 @@
   watch(
     () => props.modelValue,
     (visible) => {
-      if (visible && props.plugin) {
+      if (visible && (props.scope === 'core' || props.plugin)) {
         resetAll()
         runCheck()
       }
@@ -284,10 +306,13 @@
   }
 
   const runCheck = async () => {
-    if (!props.plugin) return
+    if (props.scope !== 'core' && !props.plugin) return
     checking.value = true
     try {
-      const res: any = await pluginApi.composerCheck({ id: props.plugin.id, name: props.plugin.name })
+      const res: any =
+        props.scope === 'core'
+          ? await upgradeApi.composerCheck()
+          : await pluginApi.composerCheck({ id: props.plugin!.id, name: props.plugin!.name })
       state.value = res || {}
       env.value = res?.env || null
       buildManualCommand()
@@ -297,15 +322,18 @@
   }
 
   const startInstall = async () => {
-    if (!props.plugin || !canInstall.value) return
+    if ((props.scope !== 'core' && !props.plugin) || !canInstall.value) return
     installing.value = true
     runStatus.value = 'queued'
     try {
-      const job: any = await pluginApi.composerInstall({
-        id: props.plugin.id,
-        name: props.plugin.name,
-        targets: installTargets.value
-      })
+      const job: any =
+        props.scope === 'core'
+          ? await upgradeApi.composerInstall(installTargets.value)
+          : await pluginApi.composerInstall({
+              id: props.plugin!.id,
+              name: props.plugin!.name,
+              targets: installTargets.value
+            })
       jobId.value = job?.job_id || ''
       channel.value = job?.channel || ''
       // 轮询前先取一次历史快照回填，再接增量
@@ -318,6 +346,7 @@
 
   const startPoll = () => {
     stopPoll()
+    pollFailures = 0
     // 轮询 composerStatus 快照：每次仅追加新行，实现终端式逐行输出；
     // push 通道不可用时此为可靠保底（后端同时逐行推 push，二者行序一致）。
     pollTimer = setInterval(pollOnce, 800)
@@ -335,6 +364,7 @@
     try {
       const snap: any = await pluginApi.composerStatus(jobId.value)
       if (!snap) return
+      pollFailures = 0
       const log: string[] = Array.isArray(snap.log) ? snap.log : []
       if (log.length > shownCount.value) {
         appendLines(log.slice(shownCount.value))
@@ -345,7 +375,16 @@
         finishJob(snap)
       }
     } catch {
-      // 单次轮询失败忽略，等待下次
+      // 单次失败忽略，但快照过期后每次都会失败，连续 5 次即止损，与升级页口径一致
+      pollFailures += 1
+      if (pollFailures >= 5) {
+        stopPoll()
+        installing.value = false
+        runStatus.value = 'failed'
+        doneOk.value = false
+        doneMessage.value =
+          '已连续获取不到任务进度（快照过期或任务未开始执行），请确认队列消费进程已启动后重试'
+      }
     }
   }
 
@@ -365,7 +404,7 @@
       doneMessage.value = snap.reloaded
         ? '依赖安装完成，已平滑重载生效。'
         : snap.message || '依赖安装完成，但需手动重启服务生效。'
-      emit('success', props.plugin as PluginRecord)
+      emit('success', props.plugin)
     } else {
       doneOk.value = false
       doneMessage.value = snap.message || `composer 执行失败（退出码 ${snap.exit_code ?? '未知'}）`

@@ -9,15 +9,23 @@ use app\service\system\AuditService;
 use app\service\system\BackupService;
 use app\service\system\DatabaseService;
 use app\service\system\PhinxService;
+use app\basic\AdapterRegistry;
+use app\basic\ChannelAuthRegistry;
 use app\basic\EventRegistry;
+use app\basic\MiddlewareRegistry;
+use app\basic\ServiceRegistry;
+use app\basic\TaskRegistry;
 use app\cache\CacheManager;
 use app\cache\UserMenuCache;
+use app\service\auth\IdentityService;
+use app\service\notify\NotifyService;
 use app\exception\ApiException;
 use app\model\plugin\App as Plugin;
 use app\model\system\Backup;
 use app\model\system\Menu;
 use app\model\system\Migration;
 use app\utils\Directory;
+use app\utils\RedisLock;
 use app\utils\Security;
 use support\Log;
 use support\Redis;
@@ -26,6 +34,9 @@ use ZipArchive;
 
 class PluginManager
 {
+    /** 允许卸载的状态：禁用/已安装/异常（-1 放行，避免异常插件陷入既不能禁用也不能卸载的死锁） */
+    public const UNINSTALLABLE_STATUSES = [0, 2, -1];
+
     /** 插件升级串行锁键（市场级联升级与本地安装包升级共用一把，全局串行化） */
     protected const UPGRADE_LOCK_KEY = 'atrman:plugin:cascade:lock';
 
@@ -103,7 +114,6 @@ class PluginManager
         return $plugins;
     }
 
-
     /** 恢复插件数据库记录快照。 */
     protected static function restorePluginSnapshot(string $pluginName, ?array $snapshot): void
     {
@@ -168,7 +178,6 @@ class PluginManager
 
             $manifest['path'] = 'plugin/' . $pluginName;
             $manifest['package_name'] = basename($zipPath);
-            // 不再写 package_hash：全代码库无读取方，留着只会在审计时让人误以为做过比对
 
             if ($operation === 'install') {
                 $plugin = PluginManifestService::syncPlugin($manifest);
@@ -193,10 +202,10 @@ class PluginManager
             throw $e;
         } finally {
             if ($completed && $backupDir && is_dir($backupDir)) {
-                Directory::removeDirWithin($backupDir, FileService::pluginBackupRoot());
+                Directory::removeDirWithinBestEffort($backupDir, FileService::pluginBackupRoot());
             }
             if (is_dir($workDir)) {
-                Directory::removeDirWithin($workDir, $packageRoot);
+                Directory::removeDirWithinBestEffort($workDir, $packageRoot);
             }
         }
 
@@ -319,7 +328,7 @@ class PluginManager
 
     /**
      * 插件安装数据库执行：有 database/migrations 则直接执行 PHP 迁移，
-     * 否则包装 install.sql 执行（占位符与 executeInstallSql 同口径）。
+     * 否则包装 install.sql 执行（占位符替换见下方 replacements）。
      */
     private static function installDatabase(Plugin $plugin): void
     {
@@ -423,9 +432,10 @@ class PluginManager
         $pluginName = '';
         $targetReplaced = false;
         $completed = false;
+        $dataSnapshot = null;
 
         try {
-            FileService::extractZipSafely($zipPath, $extractDir);
+            FileService::extractBackupZipSafely($zipPath, $extractDir);
             $sourceDir = FileService::findPackageSourceDir($extractDir);
             $restoreSql = $sourceDir . '/restore.sql';
             if (!is_file($restoreSql)) {
@@ -464,7 +474,9 @@ class PluginManager
             }
             $plugin->save();
 
-            DatabaseService::deletePluginRestoreData($pluginName);
+            // 数据快照先于删除：restore.sql 含 DDL（隐式提交），中途失败事务保护不了，靠快照回灌
+            $dataSnapshot = DatabaseService::pluginDataSnapshot($pluginName);
+            DatabaseService::deletePluginRestoreData($pluginName, $dataSnapshot);
             DatabaseService::executeSqlFile($restoreSqlCopy);
             self::clearRuntimeCaches();
             $completed = true;
@@ -485,13 +497,21 @@ class PluginManager
             if ($pluginName !== '') {
                 self::restorePluginSnapshot($pluginName, $oldSnapshot);
             }
+            if ($dataSnapshot !== null) {
+                try {
+                    DatabaseService::restorePluginDataSnapshot($pluginName, $dataSnapshot);
+                } catch (\Throwable $e2) {
+                    Log::error('[插件恢复] 数据回滚失败 plugin=' . $pluginName . '：' . $e2->getMessage());
+                    throw new ApiException($e->getMessage() . '；数据自动回滚失败，请按备份人工恢复', 0, $e);
+                }
+            }
             throw $e;
         } finally {
             if ($completed && $backupDir && is_dir($backupDir)) {
-                Directory::removeDirWithin($backupDir, FileService::pluginBackupRoot());
+                Directory::removeDirWithinBestEffort($backupDir, FileService::pluginBackupRoot());
             }
             if (is_dir($workDir)) {
-                Directory::removeDirWithin($workDir, $packageRoot);
+                Directory::removeDirWithinBestEffort($workDir, $packageRoot);
             }
         }
     }
@@ -505,10 +525,10 @@ class PluginManager
         if ($status === 1) {
             throw new ApiException('插件正在启用中，请先禁用后再卸载');
         }
-        if (!in_array($status, [0, 2], true)) {
+        if (!in_array($status, self::UNINSTALLABLE_STATUSES, true)) {
             throw new ApiException('插件未安装或已卸载，不允许卸载');
         }
-        if ($status === 0) {
+        if ($status === 0 || $status === -1) {
             self::assertNoReverseDependencies($name, '卸载', false);
         }
 
@@ -521,8 +541,13 @@ class PluginManager
         }
 
         try {
-            // shutdown：文件还在时让插件做自有清理（外部连接、文件锁等）
-            self::callHook($plugin, 'shutdown');
+            // shutdown：文件还在时让插件做自有清理（外部连接、文件锁等）；
+            // 异常态插件的钩子可能本身已坏，失败只记日志不阻断卸载
+            try {
+                self::callHook($plugin, 'shutdown');
+            } catch (\Throwable $e) {
+                Log::warning('插件 shutdown 钩子失败（已忽略）：' . $name . '：' . $e->getMessage());
+            }
 
             Db::transaction(function () use ($name, $status) {
                 $plugin = self::getPlugin($name);
@@ -541,7 +566,6 @@ class PluginManager
         }
         return true;
     }
-
 
     /** 标记插件异常状态。 */
     protected static function markPluginError(string $name, \Throwable $e): void
@@ -741,14 +765,14 @@ class PluginManager
      */
     public static function cleanupPluginRegistrations(string $pluginName): void
     {
-        \app\basic\EventRegistry::forgetByOwner($pluginName);
-        \app\basic\ServiceRegistry::forgetByOwner($pluginName);
-        \app\basic\AdapterRegistry::forgetByOwner($pluginName);
-        \app\service\notify\NotifyService::forgetByOwner($pluginName);
-        \app\service\auth\IdentityService::forgetByOwner($pluginName);
-        \app\basic\MiddlewareRegistry::forgetByOwner($pluginName);
-        \app\basic\TaskRegistry::forgetByOwner($pluginName);
-        \app\basic\ChannelAuthRegistry::forgetByOwner($pluginName);
+        EventRegistry::forgetByOwner($pluginName);
+        ServiceRegistry::forgetByOwner($pluginName);
+        AdapterRegistry::forgetByOwner($pluginName);
+        NotifyService::forgetByOwner($pluginName);
+        IdentityService::forgetByOwner($pluginName);
+        MiddlewareRegistry::forgetByOwner($pluginName);
+        TaskRegistry::forgetByOwner($pluginName);
+        ChannelAuthRegistry::forgetByOwner($pluginName);
         QueueService::forgetByOwner($pluginName);
         CacheManager::forgetByOwner($pluginName);
     }
@@ -859,11 +883,11 @@ class PluginManager
         Directory::copyDir($snapDir, $targetDir);
     }
 
-    /** 级联升级：清理快照目录。 */
+    /** 级联升级：清理快照目录（尽力而为，清理失败不掩盖升级结果）。 */
     public static function removeSnapshotDir(?string $snapDir): void
     {
-        if ($snapDir !== null && $snapDir !== '' && is_dir($snapDir)) {
-            Directory::removeDir($snapDir);
+        if ($snapDir !== null && $snapDir !== '') {
+            Directory::removeDirWithinBestEffort($snapDir, runtime_path() . '/plugin_cascade_snapshots');
         }
     }
 
@@ -1027,14 +1051,8 @@ class PluginManager
                 'install' => $installResult,
             ];
         } finally {
-            // 锁统一在此释放（令牌比对，幂等）：无论快照/停用/安装/重启在哪一步抛出都能释放，杜绝锁泄漏
-            try {
-                if ((string)Redis::get(self::UPGRADE_LOCK_KEY) === $lockToken) {
-                    Redis::del(self::UPGRADE_LOCK_KEY);
-                }
-            } catch (\Throwable $ignored) {
-                // 释放失败交由 TTL 兜底
-            }
+            // 锁统一在此释放（原子令牌比对，幂等）：无论在哪一步抛出都能释放，杜绝锁泄漏
+            RedisLock::release(self::UPGRADE_LOCK_KEY, $lockToken);
         }
     }
 
@@ -1144,7 +1162,7 @@ class PluginManager
         // 2. 业务表数据回滚（先 DROP 后按快照重建 + 回灌）
         if ($dbBackedUp) {
             try {
-                self::restorePluginTables($name, $dbSnapshot);
+                DatabaseService::rebuildPluginTables($dbSnapshot);
                 $out['db_rolled_back'] = true;
             } catch (\Throwable $e) {
                 Log::error('[revertUpgrade] DB回滚失败 app=' . $name . ' err=' . $e->getMessage());
@@ -1204,40 +1222,6 @@ class PluginManager
         }
 
         return $out;
-    }
-
-    /**
-     * 按快照回滚插件自有业务表：DROP 现有同名表 → 按快照结构重建并回灌行。
-     * 外键开关用 try/finally 收口（常驻 worker 复用连接，异常路径必须复位 FK=1）。
-     * 仅限插件自有表；跨表/核心表变更不在自动回滚范围（由上层如实提示）。
-     */
-    private static function restorePluginTables(string $name, array $snapshot): void
-    {
-        if (!$snapshot) {
-            return;
-        }
-        $root = runtime_path() . '/plugin_cascade_restore';
-        Directory::ensureDir($root);
-        $sqlFile = $root . '/' . $name . '_' . date('YmdHis') . '_' . uniqid() . '.sql';
-
-        $lines = [];
-        foreach ($snapshot as $t) {
-            $lines[] = 'DROP TABLE IF EXISTS ' . DatabaseService::quoteIdentifier((string)$t['table']) . ';';
-        }
-        $lines[] = DatabaseService::pluginTablesToSql($snapshot, false);
-        if (file_put_contents($sqlFile, implode("\n", $lines)) === false) {
-            throw new ApiException('回滚 SQL 写入失败：' . $sqlFile);
-        }
-        try {
-            Db::execute('SET FOREIGN_KEY_CHECKS=0');
-            try {
-                DatabaseService::executeSqlFile($sqlFile);
-            } finally {
-                Db::execute('SET FOREIGN_KEY_CHECKS=1');
-            }
-        } finally {
-            @unlink($sqlFile);
-        }
     }
 
     /** 依 path 字段解析插件在磁盘上的目录（找不到记录或 path 为空返回 null）。 */
@@ -1489,12 +1473,12 @@ class PluginManager
         foreach ($plugins as $plugin) {
             try {
                 self::callHook($plugin, 'boot');
-                self::loadPluginEvents((string) $plugin->name);
-                self::loadPluginCacheDomains((string) $plugin->name);
+                self::loadPluginEvents((string)$plugin->name);
+                self::loadPluginCacheDomains((string)$plugin->name);
             } catch (\Throwable $e) {
                 Log::error(sprintf(
                     '[PluginBoot] 插件 %s boot() 执行失败：%s',
-                    (string) $plugin->name,
+                    (string)$plugin->name,
                     $e->getMessage()
                 ));
             }
@@ -1524,8 +1508,8 @@ class PluginManager
             return;
         }
         foreach ($map as $event => $listeners) {
-            foreach ((array) $listeners as $listener) {
-                EventRegistry::listen((string) $event, $listener, 0, $name);
+            foreach ((array)$listeners as $listener) {
+                EventRegistry::listen((string)$event, $listener, 0, $name);
             }
         }
     }
@@ -1551,5 +1535,4 @@ class PluginManager
         }
         CacheManager::registerPluginDomains($name, $domains);
     }
-
 }
